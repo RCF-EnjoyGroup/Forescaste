@@ -118,6 +118,59 @@ def _fig_to_base64(fig: plt.Figure) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+_MES_CORTO = {
+    1: "ene", 2: "feb", 3: "mar", 4: "abr", 5: "may", 6: "jun",
+    7: "jul", 8: "ago", 9: "sep", 10: "oct", 11: "nov", 12: "dic",
+}
+
+
+class _EjeFechas(mdates.ticker.Formatter):
+    """Eje de fechas en español que SOLO etiqueta lo que cambió.
+
+    Con `DateFormatter("%b")` sobre el locator automático, cada tick llevaba
+    el mes completo aunque el mes no hubiera cambiado: el eje salía
+    "Nov Nov Nov Dic Dic Dic" (visto en el reporte futuro). Acá cada marca
+    muestra el mes en español, el año solo cuando cambia respecto a la marca
+    anterior, y el día si dos marcas caen en el mismo mes.
+    """
+
+    def format_ticks(self, values) -> list[str]:
+        etiquetas: list[str] = []
+        previo: tuple[int, int] | None = None  # (año, mes) de la marca previa
+        for valor in values:
+            fecha = mdates.num2date(valor)
+            mes = _MES_CORTO[fecha.month]
+            mismo_mes = previo == (fecha.year, fecha.month)
+            if previo is None or not mismo_mes:
+                # mes nuevo (y año si cambió respecto a la marca anterior)
+                mismo_anio = previo is not None and fecha.year == previo[0]
+                etiqueta = mes if mismo_anio else f"{mes} {str(fecha.year)[2:]}"
+            else:
+                # dos marcas en el mismo mes: el día desambigua
+                etiqueta = f"{fecha.day} {mes}"
+            previo = (fecha.year, fecha.month)
+            etiquetas.append(etiqueta)
+        return etiquetas
+
+    def __call__(self, x, pos: int = 0) -> str:  # pragma: no cover
+        return self.format_ticks([x])[0]
+
+
+def _eje_fechas(ax: plt.Axes, maxticks: int = 6) -> None:
+    """Eje X legible para series diarias: marcas dispersas, meses en español.
+
+    `maxticks` controla la densidad (los small multiples por propiedad usan
+    menos marcas para que quepan en paneles chicos). Las etiquetas muestran
+    el mes en español, el año solo cuando cambia, y el día cuando dos marcas
+    caen en el mismo mes — nunca "Nov Nov Nov".
+    """
+    locator = mdates.AutoDateLocator(
+        minticks=2, maxticks=int(maxticks), interval_multiples=True
+    )
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(_EjeFechas())
+
+
 # ------------------------------------------------------------------
 # guías de lectura por sección (texto de presentación, no lógica)
 # ------------------------------------------------------------------
@@ -783,7 +836,7 @@ def _chart_eda(demand: pd.DataFrame | None) -> str | None:
     ax.plot(daily.index, daily.values, color=_COLORS["primary"], lw=1.2)
     ax.set_title("EDA · Room nights diarios del portafolio", loc="left", fontsize=11)
     ax.set_ylabel("RN")
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%y"))
+    _eje_fechas(ax)
     ax.grid(alpha=0.25)
     fig.autofmt_xdate()
     return _fig_to_base64(fig)
@@ -872,7 +925,7 @@ def _chart_forecast(fc: pd.DataFrame) -> str | None:
     ax.plot(daily.index, daily["final_forecast_rn"], color=_COLORS["forecast"], lw=1.8, label="Forecast")
     ax.set_title("Forecast · Room nights del portafolio con banda de incertidumbre", loc="left", fontsize=11)
     ax.set_ylabel("RN")
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%y"))
+    _eje_fechas(ax)
     ax.legend(loc="best", fontsize=8)
     ax.grid(alpha=0.25)
     fig.autofmt_xdate()
@@ -896,7 +949,7 @@ def _chart_forecast_vs_actual(fc: pd.DataFrame, actual: pd.Series | None) -> str
     ax.plot(daily.index, daily["_actual"], color=_COLORS["actual"], lw=1.4, label="Real")
     ax.set_title("Forecast vs Real · RN del portafolio", loc="left", fontsize=11)
     ax.set_ylabel("RN")
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%y"))
+    _eje_fechas(ax)
     ax.legend(loc="best", fontsize=8)
     ax.grid(alpha=0.25)
     fig.autofmt_xdate()
@@ -946,7 +999,7 @@ def _chart_occupancy(fc: pd.DataFrame) -> str | None:
                     color=_COLORS["actual"], alpha=0.15, label="excede techo")
     ax.set_title("Ocupación · forecast contra techo de capacidad", loc="left", fontsize=11)
     ax.set_ylabel("RN")
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b-%y"))
+    _eje_fechas(ax)
     ax.legend(loc="best", fontsize=8)
     ax.grid(alpha=0.25)
     fig.autofmt_xdate()
@@ -998,7 +1051,7 @@ def _chart_forecast_by_property(
             ax.plot(g["stay_date"], g["_actual"], color=_COLORS["actual"], lw=1.1)
         ax.grid(alpha=0.25)
         ax.tick_params(labelsize=7)
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%b"))
+        _eje_fechas(ax, maxticks=4)
     for ax in axes.flat[len(props):]:
         ax.axis("off")
     fig.tight_layout(h_pad=1.2, w_pad=1.2)
