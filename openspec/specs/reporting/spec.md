@@ -140,11 +140,18 @@ El reporte HTML SHALL ser legible sin conocimiento previo del motor: cada secci�
 - **THEN** el panel muestra WMAPE, bias, cobertura de banda (contra el 80% nominal), convergencia del error (lead 1-2 vs 60-89), significancia del campeón (Diebold-Mariano), cold start, drift YoY y estado del registro entre corridas
 - **THEN** con tracking vintage disponible: el forecast publicado de la corrida anterior contra los reales materializados (con la cobertura de la banda publicada y la referencia al CSV de detalle) y la señal de rastreo POR PROPIEDAD de la añada con su criterio
 - **THEN** con revisión entre corridas: el delta del forecast sobre estancias comunes aún futuras (|Δ| ≤ 5% estable)
-- **THEN** la precisión se juzga por horizonte — corto (≤6d), medio (7-29d), largo (30d+) — contra bandas de la INDUSTRIA configurables (perfil resort/estacional por defecto), con pooling ponderado por volumen entre las bandas de lead del grupo; el WMAPE de ventana declara que mezcla horizontes
+- **THEN** la precisión se juzga por horizonte — corto (≤6d), medio (7-29d), medio-largo (30-59d) y rabillo (60d+, que agrupa 60-89 y 90+) — contra bandas de la INDUSTRIA configurables (perfil resort/estacional por defecto), con pooling ponderado por volumen entre las bandas de lead del grupo; el WMAPE de ventana declara que mezcla horizontes
+- **THEN** el rabillo tiene fila propia: agrupado con 30-59 bajo un único "largo (30d+)" salía "En banda" mientras el horizonte que el negocio pregunta (">60 días") quedaba diluido (medido en `real-20261111-0842`: 60-89 12.4% y 30-59 11.1% en el mismo grupo, con 90+ en 20.3%)
+- **THEN** la fila de convergencia del error declara su lente (backtest T-90..T-1, as-of) para que no se lea como contradicción con las filas de banda industria, que usan la ventana de verificación
 - **THEN** cada fila declara el criterio con el que se juzga (p. ej. «|sesgo| < 5% calibrado · < 10% visible · > 10% fuerte») y un veredicto visual
 - **THEN** la fila de tracking signal marca a los hoteles cold start (⚠ provisional) y las filas de banda citan la medición de la añada publicada reciente cuando cubre los leads del grupo
 - **WHEN** una métrica no es medible en el modo de corrida (p. ej. cobertura en corrida futura)
 - **THEN** la fila se presenta como N/D con el motivo, nunca se omite silenciosamente
+
+#### Scenario: Banda de exactitud por horizonte en la documentación técnica
+- **WHEN** la corrida genera `technical_documentation.md`
+- **THEN** el documento publica la tabla de umbrales por horizonte (en banda / ajustar desde / deteriorado desde) con su fuente, y la regla de consumo: a ≤ 30 días el punto (P50) es comprometible a nivel diario; a > 60 días el punto es dirección y se consume la banda P10-P90 con granularidad semanal/mensual
+- **THEN** sin `benchmark_bands` configuradas la sección se omite (la corrida no falla)
 
 #### Scenario: Guías de lectura plegables
 - **WHEN** se renderiza una sección de gráfico

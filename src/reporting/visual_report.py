@@ -423,11 +423,16 @@ def _validation_panel(
     # --- Precisión por horizonte contra banda de la INDUSTRIA (resort)
     # El pooling entre bandas del grupo es honesto: Σ|e| = Σ(mae·n) y
     # Σ|actual| = Σ(mae·n)/wmape → WMAPE del grupo ponderado por volumen.
+    # El rabillo (>60d) tiene fila PROPIA: agrupado con 30-59 bajo un único
+    # "largo (30d+)" salía "En banda" mientras el horizonte que el negocio
+    # preguntaba deteriorado no se veía (real-20261111-0842: 60-89 12.4% y
+    # 90+ 20.3% conviviendo con 30-59 11.1% en el mismo grupo).
     if lead_band_breakdown and benchmark_bands:
         grupos: list[tuple[str, tuple[str, ...], str]] = [
             ("corto (≤6d)", ("1-2", "3-6"), "short"),
             ("medio (7-29d)", ("7-13", "14-29"), "mid"),
-            ("largo (30d+)", ("30-59", "60-89", "90+"), "long"),
+            ("medio-largo (30-59d)", ("30-59",), "long"),
+            ("rabillo (60d+)", ("60-89", "90+"), "long"),
         ]
         by_band = {
             str(r.get("lead_band")): r for r in lead_band_breakdown
@@ -533,8 +538,13 @@ def _validation_panel(
                 "Convergencia del error",
                 f"{float(short['wmape']):.1%} (lead 1-2) vs "
                 f"{float(long_['wmape']):.1%} (60-89)",
-                "el error al cierre debe ser mucho menor que a 90 días "
-                f"(razón {ratio:.1f}×)",
+                # la lente se declara: esta fila mide el BACKTEST as-of
+                # (T-90..T-1), no la ventana de verificación que usan las
+                # filas de banda industria de arriba — el mismo 60-89 vale
+                # menos en la ventana publicada y las dos cifras no se
+                # contradicen, miden cosas distintas
+                "backtest T-90..T-1 (as-of): el error al cierre debe ser "
+                f"mucho menor que a 90 días (razón {ratio:.1f}×)",
                 nivel,
             )
 

@@ -1515,6 +1515,7 @@ def run_end_to_end(
             cold_start_properties=cold_start_properties,
             bias_report=bias_report,
             vintage_tracking=vintage_tracking,
+            benchmark_bands=dict(config.monitoring or {}).get("benchmark_bands"),
             forecast_revision=forecast_rev,
         ),
     )
@@ -1686,6 +1687,62 @@ def _fold_metrics() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _accuracy_band_md(benchmark_bands: dict | None) -> str:
+    """Sección de banda de exactitud por horizonte + regla de consumo.
+
+    Gobernanza (palanca 3 de "confiable a más de 60 días"): el WMAPE se
+    juzga POR HORIZONTE contra la banda de la industria hotelera, y el
+    forecast a leads largos se consume como BANDA de planeación con
+    granularidad semanal, no como compromiso diario. Publicar el criterio
+    evita que "¿está bueno el modelo?" se negocie corrida por corrida.
+    """
+    if not benchmark_bands:
+        return ""
+    etiquetas = {
+        "short": ("corto (leads 1-7d)", "≤ 30d"),
+        "mid": ("medio (8-30d)", "8-30d"),
+        "long": ("largo (31-90d)", "31-90d"),
+    }
+    filas = []
+    for key, (etiqueta, _rango) in etiquetas.items():
+        banda = benchmark_bands.get(key)
+        if not banda:
+            continue
+        en_banda, deteriorado = float(banda[0]), float(banda[1])
+        filas.append(
+            f"| {etiqueta} | < {en_banda:.0%} | {en_banda:.0%}–{deteriorado:.0%} "
+            f"| > {deteriorado:.0%} |"
+        )
+    if not filas:
+        return ""
+    tabla = "\n".join(filas)
+    return f"""
+## Banda de exactitud por horizonte (criterio de consumo)
+
+El WMAPE se juzga **por horizonte** contra la banda de la industria hotelera
+(perfil resort/estacional, estándar HospitalityOS 2026), no contra un único
+número global: cada horizonte tiene su umbral de referencia y el panel del
+reporte HTML publica el veredicto por grupo (corto / medio / medio-largo /
+rabillo).
+
+| horizonte | WMAPE en banda | ajustar desde | deteriorado desde |
+|---|---|---|---|
+{tabla}
+
+Lectura operativa — qué se puede hacer con el forecast en cada horizonte:
+
+- **≤ 30 días**: el punto (P50) es comprometible a nivel diario.
+- **> 60 días**: el punto es **dirección, no compromiso**. Consumir la banda
+  P10-P90 y el agregado **semanal/mensual** (el ruido diario se cancela al
+  agregar); las decisiones de grupos, rate strategy y presupuesto se toman
+  contra la banda, no contra el número puntual diario.
+- El desglose por banda de lead (WMAPE, bias, n_obs) está en `by_lead_band`
+  del accuracy report; la cobertura empírica de la banda por propiedad y
+  banda de lead, en `interval_coverage`.
+
+"""
+
+
 def _technical_doc(
     *,
     sample_data: bool,
@@ -1705,6 +1762,7 @@ def _technical_doc(
     bias_report: dict | None = None,
     vintage_tracking: dict | None = None,
     forecast_revision: dict | None = None,
+    benchmark_bands: dict | None = None,
 ) -> str:
     disclaimer = (
         "> ⚠️ **DISCLAIMER**: corrida ejecutada con datos de MUESTRA en el esquema real "
@@ -1860,6 +1918,7 @@ def _technical_doc(
         "días/nuevos-reales reales del registro. La selección por propiedad "
         "retiene al incumbente salvo ventaja material (histéresis anti-churn).\n"
     )
+    accuracy_band_md = _accuracy_band_md(benchmark_bands)
     return f"""# Documentación técnica — Room Nights Forecasting Engine
 
 {disclaimer}
@@ -1897,7 +1956,7 @@ Detección automática de esquema (sin asumir nombres de columna).
 - Calibración: {interval_note}.
 {coverage_md}
 ## Monitoreo y operación
-{monitoring_md}{bias_md}{vintage_md}{revision_md}{cold_start_md}
+{monitoring_md}{bias_md}{vintage_md}{revision_md}{cold_start_md}{accuracy_band_md}
 ## Limitaciones del modelo
 1. Sin datos externos: clima, competencia y eventos propietarios fuera de alcance.
 2. ETS/SARIMAX se entrenan sobre series posicionales: con huecos severos el paso

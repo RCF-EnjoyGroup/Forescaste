@@ -631,16 +631,41 @@ def test_panel_benchmark_bands_por_horizonte(tmp_path):
         benchmark_bands={"short": [0.07, 0.12], "mid": [0.18, 0.22], "long": [0.25, 0.30]},
     )
     html = out.read_text(encoding="utf-8")
-    # tres grupos con su pooled exacto: corto 48/1120=4.3%, medio 1224/7612=16.1%,
-    # largo 5292/31200=17.0% → todos "En banda"
+    # cuatro grupos con su pooled exacto: corto 48/1120=4.3%, medio 1224/7612=16.1%,
+    # medio-largo (30-59) 2700/15000=18.0%, rabillo (60d+) 2592/16200=16.0%
     assert "WMAPE corto (≤6d) vs banda industria" in html
     assert "WMAPE medio (7-29d) vs banda industria" in html
-    assert "WMAPE largo (30d+) vs banda industria" in html
-    assert html.count("En banda") >= 3
-    assert "4.3%" in html and "16.1%" in html and "17.0%" in html
+    assert "WMAPE medio-largo (30-59d) vs banda industria" in html
+    assert "WMAPE rabillo (60d+) vs banda industria" in html
+    assert html.count("En banda") >= 4
+    assert "4.3%" in html and "16.1%" in html
+    assert "18.0%" in html and "16.0%" in html
     assert "banda resort" in html and "HospitalityOS" in html
     # la fila de ventana declara que mezcla horizontes
     assert "mezcla horizontes" in html
+
+
+def test_panel_rabillo_separado_del_grupo_largo(tmp_path):
+    """El rabillo (>60d) tiene su propia fila: agrupado con 30-59 se ocultaba.
+
+    Caso real (real-20261111-0842): 60-89 en 12.4% y 90+ en 20.3% convivían
+    con 30-59 en 11.1% bajo un unico "largo (30d+)" que salia "En banda" —
+    el horizonte que el negocio pregunta (">60 dias") no era visible.
+    """
+    rows = _lead_band_breakdown()
+    rows.append({"lead_band": "90+", "wmape": 0.45, "mae": 21.0, "n_obs": 6})
+    out = generate_visual_report(
+        tmp_path, _fc_multi_propiedad(),
+        metrics={"wmape": 0.14, "mape": 26.0, "bias": 0.02, "n_obs": 546},
+        lead_band_breakdown=rows,
+        benchmark_bands={"short": [0.07, 0.12], "mid": [0.18, 0.22], "long": [0.25, 0.30]},
+    )
+    html = out.read_text(encoding="utf-8")
+    # rabillo = (16*162 + 21*6)/(162+6) = 16.2% → sigue en banda, pero ya NO
+    # esta escondido dentro del grupo largo: su fila existe y es propia
+    assert "WMAPE rabillo (60d+) vs banda industria" in html
+    assert "medio-largo (30-59d)" in html
+    assert "largo (30d+)" not in html
 
 
 def test_panel_benchmark_band_deteriorada_marca(tmp_path):
