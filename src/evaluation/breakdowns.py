@@ -63,6 +63,29 @@ def lead_band(lead_days) -> str:
     return "90+"
 
 
+# Rabillo largo: las bandas que comparten celda de CALIBRACIÓN del sesgo.
+# Con 4 folds × 90d de horizonte, ``90+`` produce 4 observaciones por
+# propiedad (1 día de horizonte × 4 folds) — siempre bajo ``min_obs`` —
+# mientras ``60-89`` produce ~120. Agrupar deja el sesgo del lead 90 sin
+# corregir (defecto observado en real-20261111-0842: sesgo +16.9% a 90+).
+LONG_TAIL_BANDS = ("60-89", "90+")
+LONG_TAIL_CAL_BAND = "60+"
+
+
+def calibration_band(lead_days) -> str:
+    """Banda de CALIBRACIÓN (no de reporte) de una observación.
+
+    El rabillo largo (leads >= 60) comparte UNA celda de estimación: la
+    física de reserva es la misma (el on-the-books cubre poco y el pickup
+    esperado domina el punto) y la muestra del lead 90 aislada es
+    inusable. El factor se estima agrupado y se publica EXPANDIDO a las
+    bandas canónicas, de modo que el reporte y el manifiesto no cambian
+    de forma. Para leads <= 59 devuelve la banda canónica.
+    """
+    band = lead_band(lead_days)
+    return LONG_TAIL_CAL_BAND if band in LONG_TAIL_BANDS else band
+
+
 def interval_coverage(
     df: pd.DataFrame,
     property_col: str = "property",

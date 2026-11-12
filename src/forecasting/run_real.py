@@ -308,6 +308,7 @@ def per_property_backtest(
     *,
     cap: pd.DataFrame | None = None,
     fold_predictions: pd.DataFrame | None = None,
+    pool_long_tail: bool = False,
 ) -> pd.DataFrame:
     """Backtest por propiedad con el MISMO pipeline del runner (campeón opera).
 
@@ -341,9 +342,12 @@ def per_property_backtest(
     )
     if fold_predictions is not None and len(fold_predictions) > 0:
         # corrección de bias aprendida de los folds AS-OF de esta ventana
-        # (misma evidencia que habría visto la corrida operada entonces)
+        # (misma evidencia que habría visto la corrida operada entonces);
+        # `pool_long_tail` viene de la config para que la evaluación mida
+        # literalmente lo que publicaría el runner con el knob activo
         factors_bt, _ = lead_bias_factors(
-            fold_predictions, models, blend_bt, dem
+            fold_predictions, models, blend_bt, dem,
+            pool_long_tail=pool_long_tail,
         )
         raw = apply_bias_factors(raw, factors_bt)
 
@@ -536,6 +540,11 @@ def main(argv: list[str] | None = None) -> int:
             dem, pick, cutoff, horizon=horizon, curve_params=curve_params,
             holiday_calendar=holiday_cal, model_by_property=eval_models,
             fold_metrics=folds_eval, cap=cap, fold_predictions=preds_eval,
+            pool_long_tail=bool(
+                ((cfg.monitoring or {}).get("bias_correction") or {}).get(
+                    "pool_long_tail", False
+                )
+            ),
         )
         if eval_bt.empty:
             print("ERROR: el backtest previo al corte no produjo observaciones reales.", file=sys.stderr)

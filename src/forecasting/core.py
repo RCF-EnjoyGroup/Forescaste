@@ -788,6 +788,7 @@ def lead_bias_factors(
     min_consistency: float = 0.75,
     seasonal_cells: bool = False,
     fold_recency_decay: float = 1.0,
+    pool_long_tail: bool = False,
 ) -> tuple[dict, dict]:
     """Corrección de bias por (propiedad, banda de lead) — evidencia de folds.
 
@@ -814,6 +815,20 @@ def lead_bias_factors(
       el bias y en la votación de consistencia (mismo convenio de las
       bandas); con 1.0, pesos uniformes.
 
+    Con ``pool_long_tail=True`` las bandas ``60-89`` y ``90+`` comparten
+    UNA celda de estimación ``(propiedad, "60+")``. La razón es de muestra:
+    con 4 folds × 90d de horizonte el lead 90 produce 4 observaciones por
+    propiedad — siempre bajo ``min_obs`` — así que su sesgo documentado
+    (+16.9% en el backtest de real-20261111-0842) quedaba sin corregir
+    por construcción, mientras el mismo rabillo a 60-89 (n≈120) sí
+    corregía. El estimador (gates incluidos) opera sobre la celda
+    agrupada con composición honesta — celda agrupada → celda propia de la
+    banda → 1.0, para que agrupar nunca borre una corrección que la banda
+    ya tenía — y el factor se publica expandido a las bandas canónicas:
+    los consumidores de factores, el reporte y el manifiesto mantienen su
+    forma; las celdas del rabillo declaran ``cal_band``/``cal_n_obs`` y la
+    procedencia (``source``) para que la agregación sea auditable.
+
     Con ``seasonal_cells=True`` además se estima por
     **(propiedad, banda, temporada del stay)** (high/shoulder/low por
     calendario — dimensión conocible a-priori): la celda estacional lleva
@@ -839,7 +854,13 @@ def lead_bias_factors(
     vieja (el mismo convenio de ``operative_residual_bands``). Con 1.0
     el estimador es bit a bit el actual.
     """
-    from src.evaluation.breakdowns import lead_band, season_of_stay
+    from src.evaluation.breakdowns import (
+        LONG_TAIL_BANDS,
+        LONG_TAIL_CAL_BAND,
+        calibration_band,
+        lead_band,
+        season_of_stay,
+    )
 
     factors: dict = {}
     frame = _operative_forecast_frame(
@@ -849,6 +870,13 @@ def lead_bias_factors(
         return factors, {"note": "sin predicciones de folds (sin corrección)"}
     work = frame.dropna(subset=["forecast", "actual"]).copy()
     work["lead_band"] = work["lead_days"].map(lead_band)
+    # celda de calibración: con el rabillo agrupado, 60-89 y 90+ comparten
+    # la estimación (el factor se expande a las bandas canónicas al publicar)
+    work["cal_band"] = (
+        work["lead_days"].map(calibration_band)
+        if pool_long_tail
+        else work["lead_band"]
+    )
     decay = float(min(max(fold_recency_decay, 0.0), 1.0))
     if "fold" in work.columns and decay < 1.0:
         max_fold = pd.to_numeric(work["fold"], errors="coerce").max()
@@ -858,24 +886,79 @@ def lead_bias_factors(
     else:
         work["fold_weight"] = 1.0
 
+    # bandas canónicas que cubre una celda de calibración (para expandir)
+    def _bandas_de(cal_band: str) -> list[str]:
+        return list(LONG_TAIL_BANDS) if cal_band == LONG_TAIL_CAL_BAND else [cal_band]
+
     cells: list[dict] = []
     band_factors: dict[tuple[str, str], float] = {}
     n_corrected = 0
-    for (prop, band), grp in work.groupby(["property", "lead_band"], observed=True):
-        result = _bias_cell_estimate(
+    for (prop, cal_band), grp in work.groupby(["property", "cal_band"], observed=True):
+        pooled = _bias_cell_estimate(
             grp, min_obs=min_obs, shrinkage=shrinkage, max_rel=max_rel,
             min_correction=min_correction, min_consistency=min_consistency,
         )
-        if result["applied"]:
-            n_corrected += 1
-            band_factors[(str(prop), str(band))] = result["factor"]
-        # contratos rincon: solo celdas con gates pasados entran al dict
-        # (los callers tratan "sin llave" como factor 1.0)
-        if result["reason"] is None:
-            factors[(str(prop), str(band))] = result["factor"]
-        cells.append(
-            {"property": str(prop), "lead_band": str(band), **_cell_public(result)}
-        )
+        # evidencia propia de cada banda canónica: la composición es
+        #   celda agrupada (si pasa gates) → celda propia de la banda → 1.0
+        # Una celda agrupada bloqueada NO puede borrar una corrección que la
+        # banda ya tenía: el rabillo mezcla signos (FIESTA 60-89 sub-estima
+        # −5.6% y 90+ sobre-estima +26% en los folds) y la agrupación voltea
+        # el voto de consistencia. Sin el fallback, agrupar RESTABA
+        # correcciones — el A/B del 2026-11-12 lo midió (FIESTA 60-89 pasó
+        # de ×1.0445 a 1.0 y su WMAPE 5.6%→8.5%).
+        own_est = {
+            band: _bias_cell_estimate(
+                grp.loc[grp["lead_band"] == band],
+                min_obs=min_obs, shrinkage=shrinkage, max_rel=max_rel,
+                min_correction=min_correction, min_consistency=min_consistency,
+            )
+            for band in _bandas_de(str(cal_band))
+        }
+        for band in _bandas_de(str(cal_band)):
+            prop_b = (str(prop), band)
+            own = own_est[band]
+            agregada = str(cal_band) == LONG_TAIL_CAL_BAND
+            if pooled["reason"] is None:
+                used, source = pooled, ("pool" if agregada else "band")
+            elif own["reason"] is None:
+                used, source = own, "band"
+            else:
+                used, source = own, "none"
+            public = _cell_public(used)
+            if used["applied"]:
+                n_corrected += 1
+                band_factors[prop_b] = used["factor"]
+            # contratos rincon: solo celdas con gates pasados entran al dict
+            # (los callers tratan "sin llave" como factor 1.0)
+            if used["reason"] is None:
+                factors[prop_b] = used["factor"]
+            own_rows = grp.loc[grp["lead_band"] == band]
+            rel_banda = (
+                float(
+                    (own_rows["forecast"] - own_rows["actual"]).sum()
+                    / own_rows["actual"].abs().sum()
+                )
+                if len(own_rows) and float(own_rows["actual"].abs().sum()) > 0
+                else None
+            )
+            cells.append({
+                "property": str(prop),
+                "lead_band": band,
+                "cal_band": str(cal_band),
+                "source": source,
+                # evidencia de la celda AGRUPADA (n≈124): la que justifica
+                # corregir el lead 90, que aislado tiene 4 observaciones
+                "cal_n_obs": pooled["n_obs"],
+                "cal_rel_bias": pooled["rel_bias"],
+                "cal_consistency": pooled["consistency"],
+                "cal_factor": pooled["factor"],
+                "cal_applied": pooled["applied"],
+                "cal_reason": pooled["reason"],
+                # estimación USADA (agrupada o propia de la banda)
+                **public,
+                "n_obs": int(len(own_rows)),
+                "rel_bias_banda": rel_banda,
+            })
 
     if not seasonal_cells:
         return factors, {
@@ -891,31 +974,38 @@ def lead_bias_factors(
     # ----- celdas estacionales: el régimen del que el gate por banda
     # desconfía, aislado. El sesgo FIESTA −13.5% del horizonte ago-oct
     # era inconsistente ENTRE estaciones y consistente DENTRO de una.
+    # Con el rabillo agrupado la estimación estacional también opera sobre
+    # la celda ``(propiedad, "60+", temporada)`` y el resultado se expande
+    # a las bandas canónicas al publicar (misma disciplina que la banda).
     work["season"] = season_of_stay(work["stay_date"])
     season_cells: list[dict] = []
     composed: dict[tuple[str, str, str], float] = {}
     n_season_cells = 0
-    for (prop, band, season), grp in work.groupby(
-        ["property", "lead_band", "season"], observed=True
+    for (prop, cal_band, season), grp in work.groupby(
+        ["property", "cal_band", "season"], observed=True
     ):
         est = _bias_cell_estimate(
             grp, min_obs=min_obs, shrinkage=shrinkage, max_rel=max_rel,
             min_correction=min_correction, min_consistency=min_consistency,
         )
-        band_factor = float(band_factors.get((str(prop), str(band)), 1.0))
-        if est["applied"]:
-            final, source = float(est["factor"]), "season"
-            n_season_cells += 1
-        elif band_factor != 1.0:
-            final, source = band_factor, "band"
-        else:
-            final, source = 1.0, "none"
-        composed[(str(prop), str(band), str(season))] = final
-        season_cells.append(
-            {"property": str(prop), "lead_band": str(band), "season": str(season),
-             "band_factor": band_factor,
-             **_cell_public(est), "factor": final, "source": source}
-        )
+        for band in _bandas_de(str(cal_band)):
+            # la escalera hereda el factor COMPUESTO de la banda canónica
+            # (agrupado → propio → 1.0), ya calculado arriba
+            band_factor = float(band_factors.get((str(prop), band), 1.0))
+            if est["applied"]:
+                final, source = float(est["factor"]), "season"
+            elif band_factor != 1.0:
+                final, source = band_factor, "band"
+            else:
+                final, source = 1.0, "none"
+            composed[(str(prop), band, str(season))] = final
+            if source == "season":
+                n_season_cells += 1
+            season_cells.append(
+                {"property": str(prop), "lead_band": band, "season": str(season),
+                 "cal_band": str(cal_band), "band_factor": band_factor,
+                 **_cell_public(est), "factor": final, "source": source}
+            )
     return composed, {
         "n_cells": len(cells),
         "n_corrected": n_corrected,

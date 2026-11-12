@@ -934,6 +934,7 @@ def run_end_to_end(
             max_rel=float(bias_cfg.get("max_rel", 0.30)),
             seasonal_cells=seasonal_cells,
             fold_recency_decay=float(bias_cfg.get("fold_recency_decay", 1.0)),
+            pool_long_tail=bool(bias_cfg.get("pool_long_tail", False)),
         )
         raw = apply_bias_factors(
             raw, bias_factors,
