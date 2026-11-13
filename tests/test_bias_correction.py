@@ -277,8 +277,14 @@ def test_incumbente_retenido_sin_ventaja_material():
 
 
 def test_incumbente_reemplazado_con_ventaja_material():
-    """Challenger 10% mejor → SÍ cambia (la histéresis no es un candado)."""
-    fm = _fold_metrics_dos_modelos(wmape_a=0.100, wmape_b=0.090)
+    """Challenger claramente mejor (−20% WMAPE) → SÍ cambia.
+
+    Con el margen default de 10% del composite, una ventaja de ~10% de WMAPE
+    queda en el borde (el penal de bias la acerca al umbral); la ventaja
+    material que cede la histéresis es la que supera holgadamente el ruido
+    de 4 folds (notebooks/validacion_seleccion.ipynb, 2026-11-13).
+    """
+    fm = _fold_metrics_dos_modelos(wmape_a=0.100, wmape_b=0.080)
     sel = select_per_property(
         fm, global_champion="a", incumbent={"corin": "a"}
     )

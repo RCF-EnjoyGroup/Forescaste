@@ -26,14 +26,23 @@ BIAS_PENALTY = 0.5  # peso de |bias| relativo al WMAPE en el score compuesto
 STABILITY_WEIGHT = 0.25  # peso de la volatilidad del WMAPE entre ventanas
 MIN_FOLDS_PER_PROPERTY = 3
 # margen de materialidad del override por propiedad: un candidato local solo
-# desplaza al campeón global si lo supera por > 5% relativo del score
+# desplaza al campeón global si lo supera por > 10% relativo del score
 # compuesto EN ESA PROPIEDAD. Con 4 folds × 90d las diferencias pequeñas
 # están dentro del ruido muestral (el DM solo corre campeón vs subcampeón
 # GLOBAL) y sin margen el modelo por propiedad oscila entre corridas —
 # churn observado: FIESTA lightgbm↔seasonal_naive, MARINA lightgbm↔xgboost.
+# Evidencia del margen 10% (notebook notebooks/validacion_seleccion.ipynb,
+# 2026-11-13): el caso FIESTA 11→12-nov cruzó el margen de 5% con ratio 0.924
+# y el cambio costó +3.72 pp de WMAPE y −8.84 pp de sesgo (~1,235 RN) en la
+# propiedad con el 69% del volumen; con margen 10% el incumbente se retiene y
+# el WMAPE de portafolio realizado queda en 11.65% vs 14.20% (sesgo +1.8% vs
+# −4.25%). Los tres primeros candidatos caben en 0.7 pp de composite con 4
+# folds: la decisión por defecto exige ventajas claramente sobre el ruido.
+# Revisión en corridas reales: si un override que 10% bloquea resulta bueno,
+# se documenta y se revisa (A/B con criterios pre-registrados).
 # Mismo espíritu que BLEND_ACCURACY_MARGIN: la heterogeneidad se paga con
 # evidencia, no con empates.
-PROPERTY_OVERRIDE_MARGIN = 0.05
+PROPERTY_OVERRIDE_MARGIN = 0.10
 # composite ponderado por lead: los leads operativos (1-30) pesan ~2.8x por
 # día que los de planeación (31-89) — un candidato plano no gana por
 # "consistencia" en el rango largo mientras destruye el patrón del corto

@@ -98,7 +98,7 @@ El sistema SHALL permitir que cada propiedad tenga su propio modelo ganador cuan
 
 #### Scenario: Override exige margen de materialidad
 - **WHEN** el ganador local de una propiedad no es el campeón global
-- **THEN** solo desplaza al campeón global si lo supera por el margen de materialidad configurado (default 5% relativo del score compuesto en esa propiedad)
+- **THEN** solo desplaza al campeón global si lo supera por el margen de materialidad configurado (default 10% relativo del score compuesto en esa propiedad; evidencia del notebook de validación de selección del 13-nov: con 5% el caso FIESTA 11→12-nov cruzó el umbral con ventaja dentro del ruido muestral y el cambio costó +3.7 pp de WMAPE realizado)
 - **THEN** dentro del margen la propiedad retiene al campeón global y la retención queda documentada en el fallback con los scores
 
 

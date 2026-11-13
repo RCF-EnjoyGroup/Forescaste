@@ -16,4 +16,4 @@
 - [x] 3.1 `tests/test_reporting.py`: grupos actualizados + `test_panel_rabillo_separado_del_grupo_largo`.
 - [x] 3.2 `tests/test_long_lead_governance.py`: umbrales publicados, regla de consumo, y omisión limpia sin config.
 - [x] 3.3 Reporte regenerado sobre corrida real (`scripts/regen_report.py` sobre copia): `medio-largo (30-59d)` 11.1% y `rabillo (60d+)` 12.6% aparecen como filas propias.
-- [ ] 3.4 Suite completa en verde.
+- [x] 3.4 Suite completa en verde.

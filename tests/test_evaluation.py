@@ -529,11 +529,13 @@ def _single_property_folds(winner_wmape: float, global_wmape: float) -> pd.DataF
 
 
 def test_override_por_propiedad_exige_margen_material():
-    """Un ganador local dentro del 5% del global NO desplaza al campeón.
+    """Un ganador local dentro del 10% del global NO desplaza al campeón.
 
     Con 4 folds × 90d las diferencias pequeñas son ruido muestral: sin
     margen el modelo por propiedad oscila entre corridas (churn observado
-    FIESTA/MARINA). La heterogeneidad se paga con evidencia.
+    FIESTA/MARINA). La heterogeneidad se paga con evidencia; el default es
+    10% desde el 13-nov (notebooks/validacion_seleccion.ipynb: con 5% el
+    caso FIESTA cruzó el umbral dentro del ruido y costó +3.72 pp).
     """
     # lightgbm 2% mejor que pickup_curve → dentro del margen → retenida
     df = _single_property_folds(winner_wmape=0.098, global_wmape=0.100)
@@ -542,8 +544,8 @@ def test_override_por_propiedad_exige_margen_material():
     assert "override retenida" in result.property_fallback["corin"]
     assert "lightgbm" in result.property_fallback["corin"]
 
-    # lightgbm 10% mejor → supera el margen → opera
-    df = _single_property_folds(winner_wmape=0.090, global_wmape=0.100)
+    # lightgbm 15% mejor → supera el margen 10% con holgura → opera
+    df = _single_property_folds(winner_wmape=0.085, global_wmape=0.100)
     result = select_per_property(df, global_champion="pickup_curve")
     assert result.by_property["corin"] == "lightgbm"
     assert "corin" not in result.property_fallback
