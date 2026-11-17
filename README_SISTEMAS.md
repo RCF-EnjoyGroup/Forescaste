@@ -2,12 +2,14 @@
 
 **Para:** equipo de sistemas / base de datos
 **Proyecto:** Pronóstico de Room Nights — Enjoy Costa Rica
-**Versión:** 2026-10-10 (v0.5.0)
+**Versión:** 2026-11-17 (v0.6.0)
 
-> v0.5.0 — sincronizado con el código: rutas reales de `config.yaml`
-> (`data.sources`), comando de ejecución `python -m src.forecasting.run_real`
-> (con los modos verificación y `--futuro`) y checklist ajustado a lo que el
-> loader realmente valida.
+> v0.6.0 — los segmentos no operativos (`Complimentary`) se excluyen en la
+> extracción, en demanda y pickup por igual (anti-join contra
+> `enjoy_segment`; ver Notas 7). v0.5.0 — sincronizado con el código: rutas
+> reales de `config.yaml` (`data.sources`), comando de ejecución
+> `python -m src.forecasting.run_real` (con los modos verificación y
+> `--futuro`) y checklist ajustado a lo que el loader realmente valida.
 
 ---
 
@@ -30,17 +32,25 @@ Exportar como **`demand_daily.csv`**:
 
 ```sql
 SELECT
-    property,
-    stay_date,
-    SUM(rooms) AS rooms_sold,
-    SUM(CAST(REPLACE(room_revenue, ',', '.') AS DOUBLE PRECISION)) AS room_revenue
-FROM staging.enjoy_fac_hotel
-WHERE snap_flag = 0
-  AND property_type not like 'MARINA'
-  AND COALESCE(ratecode, '') NOT IN ('SYSTEM_ADJUST')
-  AND rooms IS NOT NULL
-GROUP BY property, stay_date
-ORDER BY property, stay_date;
+    f.property,
+    f.stay_date,
+    SUM(f.rooms) AS rooms_sold,
+    SUM(CAST(REPLACE(f.room_revenue, ',', '.') AS DOUBLE PRECISION)) AS room_revenue
+FROM staging.enjoy_fac_hotel AS f
+WHERE f.snap_flag = 0
+  AND f.property_type not like 'MARINA'
+  AND COALESCE(f.ratecode, '') NOT IN ('SYSTEM_ADJUST')
+  AND f.rooms IS NOT NULL
+  -- segmentos no operativos fuera (v0.6.0): anti-join — NO usar INNER JOIN
+  -- (tiraría filas con eh_segment sin mapeo en enjoy_segment)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enjoy_segment AS s
+      WHERE s.eh_segment = f.eh_segment
+        AND s.market_segment_description = 'Complimentary'
+  )
+GROUP BY f.property, f.stay_date
+ORDER BY f.property, f.stay_date;
 ```
 
 ### Query 2 — Reservas en libros por anticipación (el PICKUP)
@@ -49,16 +59,24 @@ Exportar como **`pickup_by_lead.csv`**:
 
 ```sql
 SELECT
-    property,
-    stay_date,
-    (stay_date - snapshotdate) AS lead_days,
-    SUM(rooms) AS rooms_booked
-FROM staging.enjoy_fac_hotel
-WHERE snap_flag = 1
-  AND property_type not like 'MARINA'
-  AND rooms IS NOT NULL
-GROUP BY property, stay_date, (stay_date - snapshotdate)
-ORDER BY property, stay_date, lead_days;
+    f.property,
+    f.stay_date,
+    (f.stay_date - f.snapshotdate) AS lead_days,
+    SUM(f.rooms) AS rooms_booked
+FROM staging.enjoy_fac_hotel AS f
+WHERE f.snap_flag = 1
+  AND f.property_type not like 'MARINA'
+  AND f.rooms IS NOT NULL
+  -- misma exclusión que la demanda (v0.6.0): demanda y libros deben medir
+  -- la MISMA población, o la conversión libro→real queda sesgada
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enjoy_segment AS s
+      WHERE s.eh_segment = f.eh_segment
+        AND s.market_segment_description = 'Complimentary'
+  )
+GROUP BY f.property, f.stay_date, (f.stay_date - f.snapshotdate)
+ORDER BY f.property, f.stay_date, lead_days;
 ```
 
 > **Cadencia histórica de snapshots**: desde 2024 la base captura snapshots
@@ -204,6 +222,30 @@ data/
    documentado (último valor conocido por propiedad) y lo reporta. No rellenar
    con ceros — un cero rompería el techo de ocupación.
 
+6. **El segmento `Complimentary` se excluye de demanda y pickup** (desde
+   v0.6.0, 2026-11-17): las habitaciones de cortesía no son demanda operativa.
+   La exclusión va en el query con el anti-join `NOT EXISTS` de arriba — no con
+   un `LEFT JOIN` con la condición en el `ON` (ese patrón no excluye nada: el
+   LEFT JOIN conserva todas las filas de la izquierda) ni con `INNER JOIN`
+   (ese tiraría filas cuyo `eh_segment` no existe en `enjoy_segment`).
+   Antes de aplicar, verificar el valor EXACTO del segmento — si hay variantes
+   de escritura o segmentos hermanos, se excluyen solo los que se confirmen:
+
+   ```sql
+   -- spot check: valores de segmento parecidos a complimentary
+   SELECT eh_segment, market_segment_description, COUNT(*) AS filas
+   FROM enjoy_segment
+   WHERE market_segment_description ILIKE '%compl%'
+   GROUP BY 1, 2
+   ORDER BY 3 DESC;
+   ```
+
+   Impacto conocido: al re-exportar la historia completa, la demanda y el
+   pickup bajan ligeramente (solo cortesía); las métricas históricas del motor
+   se recalculan sobre la nueva población. La demanda y el pickup DEBEN
+   re-exportarse JUNTOS — si solo uno cambia, la conversión libro→real queda
+   sesgada.
+
 ---
 
 ## Verificación rápida post-exportación
@@ -216,6 +258,8 @@ data/
   Hotel Royal Corin, LIRAK, LIREL, MARINA, FIESTA
   (en capacidad pueden venir como CORIN — el alias se aplica solo)
 □ pickup_by_lead.csv contiene fechas de estadía FUTURAS (correcto)
+□ demand_daily.csv y pickup_by_lead.csv re-exportados JUNTOS con la
+  exclusión de Complimentary (v0.6.0) — misma población en ambos
 □ events.csv (si existe) → fechas YYYY-MM-DD legibles y sin duplicados
   (nombre + fecha + propiedad)
 ```
