@@ -58,7 +58,8 @@
 ### Veredicto (2026-11-17)
 
 La exclusión de Complimentary quedó operativa y el motor se adaptó sin
-cambios de código. Pendiente de confirmación con Sistemas: que
-`pickup_by_lead.csv` se exportó con el Query 2 v0.6.0 (el CSV agregado no
-permite verificarlo). Pendiente de monitoreo: sesgo global −7.25% y el
-WMAPE de MARINA/SJOSL en las próximas corridas.
+cambios de código. **Confirmado por Sistemas (17-nov): `pickup_by_lead.csv`
+se exportó con el Query 2 v0.6.0** — demanda y pickup miden la misma
+población, la conversión libro→real queda balanceada. Pendiente de
+monitoreo: sesgo global −7.25% y el WMAPE de MARINA/SJOSL en las próximas
+corridas.
