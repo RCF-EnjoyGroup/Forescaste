@@ -26,10 +26,16 @@ Las tres fuentes reales viven en `data/` (rutas configurables en
 
 ```
 data/
-├── demand_daily.csv     # demanda realizada  → property, stay_date, rooms_sold, room_revenue
-├── pickup_by_lead.csv   # reservas en libros → property, stay_date, lead_days, rooms_booked
-└── capacity_daily.csv   # capacidad oficial   → property, business_date, available_rooms
+├── demand_daily.csv     # demanda realizada  → property, stay_date, market_segment, rooms_sold, room_revenue
+├── pickup_by_lead.csv   # reservas en libros → property, stay_date, market_segment, lead_days, rooms_booked
+├── capacity_daily.csv   # capacidad oficial   → property, business_date, available_rooms
+├── events.csv           # OPCIONAL: eventos privados → event_name, event_date, property
+└── rate_mix.csv         # OPCIONAL: mezcla tarifaria → solo ADR/Revenue (adr.rate_mix_path)
 ```
+
+`rate_mix.csv` solo se lee cuando el modelo de ADR/Revenue está activado
+(`revenue.enabled` / `adr.enabled` en `config.yaml`, o `--revenue`); no
+interviene en el forecast de Room Nights.
 
 El contrato exacto de exportación (queries SQL para Sistemas, formato,
 cadencia y checklist de verificación) está en
@@ -328,7 +334,8 @@ del forecast publicado y cold start provisional declarado
 ## Documentación
 
 - [README_SISTEMAS.md](README_SISTEMAS.md) — contrato SQL de exportación para
-  el equipo de Sistemas (las 3 queries de los datos reales).
+  el equipo de Sistemas (3 queries obligatorias: demanda, pickup y capacidad;
+  más las fuentes opcionales de eventos y `rate_mix.csv`, Query 5).
 - `openspec/` — specs por capacidad, propuestas y changelog.
 - `outputs/runs/<corrida>/technical_documentation.md` — documentación técnica
   de cada corrida (incluye limitaciones y origen de las métricas).

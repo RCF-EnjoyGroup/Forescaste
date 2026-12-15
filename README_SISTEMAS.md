@@ -2,8 +2,12 @@
 
 **Para:** equipo de sistemas / base de datos
 **Proyecto:** Pronóstico de Room Nights — Enjoy Costa Rica
-**Versión:** 2026-12-09 (v0.7.0)
+**Versión:** 2026-12-15 (v0.8.0)
 
+> v0.8.0 — se documenta la Fuente 5 opcional (`rate_mix.csv`, Query 5) en el
+> resumen, el formato, la ubicación, la cadencia y el checklist. Solo la usa el
+> modelo de ADR/Revenue (`revenue.enabled` / `adr.enabled` en `config.yaml`,
+> hoy apagados): **no cambia el forecast de Room Nights**.
 > v0.7.0 — la exportación incorpora `market_segment` (mapeo de
 > `enjoy_segment`) en demanda y pickup, y el motor consume `room_revenue` como
 > segundo target (cambio `add-segment-revenue-forecast`). `market_segment` es
@@ -20,13 +24,23 @@
 ## Resumen en una frase
 
 El pipeline de pronóstico **no accede a las tablas crudas** — las ~14M de filas de
-snapshots se quedan en la base. Sistemas ejecuta **3 queries de agregación** y
-exporta **3 archivos CSV**; el notebook de analítica consume esos archivos sin
-ningún cambio de código.
+snapshots se quedan en la base. Sistemas ejecuta **3 queries de agregación obligatorias** (demanda, pickup y
+capacidad) y exporta **3 archivos CSV**; el motor de analítica consume esos
+archivos sin ningún cambio de código. Hay además **2 fuentes opcionales**:
+eventos (`events.csv`, la arma el negocio, no sale de la base) y mezcla
+tarifaria (`rate_mix.csv`, Query 5, solo para ADR/Revenue).
+
+| # | Archivo | Origen | ¿Obligatorio? | Para qué |
+|---|---|---|---|---|
+| Query 1 | `demand_daily.csv` | base (SQL) | Sí | Target del pronóstico (RN reales) |
+| Query 2 | `pickup_by_lead.csv` | base (SQL) | Sí | Reservas en libros por anticipación |
+| Query 3 | `capacity_daily.csv` | base (SQL) | Sí | Techo de capacidad / ocupación |
+| Fuente 4 | `events.csv` | negocio (manual) | No | Eventos privados conocidos por adelantado |
+| Query 5 | `rate_mix.csv` | base (SQL) | No | Modelo de ADR/Revenue por tarifa (solo si está activado) |
 
 ---
 
-## Las 3 Queries
+## Las queries (3 obligatorias + 2 fuentes opcionales)
 
 Ejecutar cada query y exportar el resultado como CSV (UTF-8, fechas `YYYY-MM-DD`).
 
@@ -146,8 +160,13 @@ evento con `property` asignada solo afecta a esa propiedad.
 ### Fuente 5 (OPCIONAL) — Mezcla tarifaria para ADR
 
 Exportar como `data/rate_mix.csv` (ruta configurable en `config.yaml` →
-`adr.rate_mix_path`). Solo se usa para el modelo de ADR; **sin este archivo el
-motor funciona igual** y declara la fuente ausente en el manifiesto.
+`adr.rate_mix_path`). Solo se usa para el modelo de ADR/Revenue, y solo cuando
+ese modelo está activado (`revenue.enabled: true` y `adr.enabled: true` en
+`config.yaml`, o corriendo con `--revenue`). **No interviene en el forecast de
+Room Nights.** Sin este archivo el motor funciona igual y declara la fuente
+ausente en el manifiesto. Con el modelo de ADR activado, el archivo es el que
+permite pasar la puerta de publicación (validación 2026-12-14: WMAPE ADR 17.27%,
+revenue 13.25%; 5 de 6 propiedades usan series por tarifa).
 
 ```
 property,stay_date,market_segment,ratecode,room_type,rooms_sold,room_revenue
@@ -164,7 +183,7 @@ CORIN,2026-01-01,Group,GROUP,STD,30,3600.00
 | Ratecodes sin mapeo | agrupar en `Otros` (política `segments.unknown_policy`); nunca descartar RN |
 | Complimentary | excluido con la misma regla anti-join que demanda y pickup |
 
-### Query 5 — Mezcla tarifaria para ADR
+#### Query 5 — SQL de `rate_mix.csv`
 
 Exportar como **`rate_mix.csv`**. Misma población que Query 1 (mismo anti-join
 y exclusiones), con `ratecode` en el grano:
@@ -254,6 +273,7 @@ demand_daily.csv   → property, stay_date, market_segment, rooms_sold, room_rev
 pickup_by_lead.csv → property, stay_date, market_segment, lead_days, rooms_booked
 capacity_daily.csv → property, business_date, available_rooms
 events.csv (opcional) → event_name, event_date, property (opcional)
+rate_mix.csv (opcional) → property, stay_date, market_segment, ratecode, rooms_sold, room_revenue
 ```
 
 ---
@@ -278,7 +298,8 @@ data/
 ├── demand_daily.csv
 ├── pickup_by_lead.csv
 ├── capacity_daily.csv
-└── events.csv   ← OPCIONAL: sin este archivo el motor funciona igual
+├── events.csv     ← OPCIONAL: sin este archivo el motor funciona igual
+└── rate_mix.csv   ← OPCIONAL: solo para ADR/Revenue (config.yaml → adr.rate_mix_path)
 ```
 
 > `data/` está en `.gitignore`: los CSV reales nunca se commitean.
@@ -293,6 +314,7 @@ data/
 | Pickup (Query 2) | Diaria | Los libros cambian todos los días (reservas/cancelaciones) |
 | Capacidad (Query 3) | Semanal o al cambio | El inventario oficial cambia poco (renovaciones/cierres) |
 | Eventos (Fuente 4, opcional) | Al conocerse / al cambio | Un evento nuevo vale más mientras más lead tenga |
+| Mezcla tarifaria (Query 5, opcional) | Diaria, junto con la Query 1 | Debe cuadrar con `demand_daily.csv` de la misma fecha de corte |
 
 > Nota: el pickup **incluye fechas de estadía futuras** — eso es correcto y
 > necesario: son las reservas vigentes que alimentan el pronóstico.
@@ -364,11 +386,13 @@ data/
   exclusión de Complimentary (v0.6.0) — misma población en ambos
 □ events.csv (si existe) → fechas YYYY-MM-DD legibles y sin duplicados
   (nombre + fecha + propiedad)
+□ rate_mix.csv (si existe) → la verificación de la Query 5 contra la Query 1
+  devuelve 0 filas (RN y revenue cuadran por propiedad/fecha/segmento)
 ```
 
 ---
 
-## Qué hace analítica con los 3 archivos
+## Qué hace analítica con los archivos
 
 Ejecuta el motor sobre los CSV (sin cambios de código). Son **dos modos
 distintos y excluyentes** — elegir uno según el objetivo:
