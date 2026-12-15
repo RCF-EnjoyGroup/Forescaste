@@ -1276,6 +1276,120 @@ def _table_backtest_lead_band(backtest_report: dict | None) -> str:
 # ------------------------------------------------------------------
 
 
+def _chart_segment_mix(segment: pd.DataFrame | None) -> str | None:
+    """Área apilada del mix de Room Nights pronosticadas por segmento."""
+    if segment is None or segment.empty or "market_segment" not in segment.columns:
+        return None
+    work = segment.loc[segment["market_segment"] != "ALL"].copy()
+    work["stay_date"] = pd.to_datetime(work["stay_date"], errors="coerce")
+    work = work.dropna(subset=["stay_date", "final_forecast_rn"])
+    if work.empty:
+        return None
+    daily = (
+        work.groupby(["stay_date", "market_segment"])["final_forecast_rn"]
+        .sum()
+        .unstack(fill_value=0.0)
+    )
+    if daily.empty:
+        return None
+    fig, ax = plt.subplots(figsize=(7.4, 2.6))
+    daily.plot(kind="area", stacked=True, ax=ax, alpha=0.85, linewidth=0)
+    ax.set_title("Mix de Room Nights pronosticadas por segmento")
+    ax.set_xlabel("")
+    ax.set_ylabel("RN")
+    ax.legend(fontsize=7, ncol=3, loc="upper left", frameon=False)
+    fig.tight_layout()
+    return _fig_to_base64(fig)
+
+
+def _chart_revenue(forecast: pd.DataFrame | None) -> str | None:
+    """Room Revenue P50 con banda P10-P90 por propiedad."""
+    if forecast is None or "final_forecast_revenue" not in forecast.columns:
+        return None
+    work = forecast
+    if "market_segment" in work.columns:
+        work = work.loc[work["market_segment"] == "ALL"]
+    work = work.copy()
+    work["stay_date"] = pd.to_datetime(work["stay_date"], errors="coerce")
+    work = work.dropna(subset=["stay_date", "final_forecast_revenue"])
+    if work.empty:
+        return None
+    fig, ax = plt.subplots(figsize=(7.4, 2.6))
+    for prop, g in work.groupby("property"):
+        g = g.sort_values("stay_date")
+        x = g["stay_date"]
+        ax.plot(x, g["final_forecast_revenue"], lw=1.3, label=str(prop))
+        if {"p10_revenue", "p90_revenue"} <= set(g.columns):
+            ax.fill_between(x, g["p10_revenue"], g["p90_revenue"], alpha=0.12)
+    ax.set_title("Room Revenue pronosticado (P50, banda P10-P90 por propiedad)")
+    ax.set_xlabel("")
+    ax.set_ylabel("Revenue")
+    ax.legend(fontsize=7, ncol=3, frameon=False)
+    fig.tight_layout()
+    return _fig_to_base64(fig)
+
+
+def _table_segment_accuracy(table: pd.DataFrame | None) -> str:
+    """Tabla de precisión por segmento con la guarda de volumen visible."""
+    if table is None or table.empty:
+        return ""
+    cols = [
+        c for c in (
+            "market_segment", "wmape", "bias", "n_obs", "read_group",
+            "excluded_by_volume",
+        )
+        if c in table.columns
+    ]
+    head = "".join(f"<th>{c}</th>" for c in cols)
+    body = []
+    for row in table.to_dict("records"):
+        cells = []
+        for c in cols:
+            v = row.get(c)
+            if isinstance(v, float):
+                if not math.isfinite(v):
+                    cells.append("<td>—</td>")
+                elif c in ("wmape", "bias"):
+                    cells.append(f"<td>{v:.1%}</td>")
+                else:
+                    cells.append(f"<td>{v:.2f}</td>")
+            else:
+                cells.append(f"<td>{v}</td>")
+        body.append("<tr>" + "".join(cells) + "</tr>")
+    return (
+        '<table class="tbl"><thead><tr>'
+        f"{head}</tr></thead><tbody>{''.join(body)}</tbody></table>"
+        '<p style="font-size:0.78em;color:#64748b;margin:8px 0 0 0">'
+        "Los segmentos bajo la guarda de volumen no publican métrica propia: "
+        "se leen en el grupo Otros (columna excluded_by_volume).</p>"
+    )
+
+def _table_watchlist(watchlist: list[dict] | None) -> str:
+    """Lista de propiedades/segmentos que requieren seguimiento."""
+    if not watchlist:
+        return ""
+    rows = []
+    for item in watchlist:
+        w = item.get("wmape")
+        b = item.get("bias")
+        w_txt = f"{float(w):.1%}" if w is not None and math.isfinite(float(w)) else "—"
+        b_txt = f"{float(b):+.1%}" if b is not None and math.isfinite(float(b)) else "—"
+        rows.append(
+            "<tr>"
+            f"<td>{item.get('scope')}</td><td>{item.get('key')}</td>"
+            f"<td>{w_txt}</td><td>{b_txt}</td><td>{item.get('reason')}</td>"
+            "</tr>"
+        )
+    return (
+        '<table class="tbl"><thead><tr><th>ámbito</th><th>clave</th>'
+        '<th>WMAPE</th><th>bias</th><th>motivo</th></tr></thead><tbody>'
+        + "".join(rows)
+        + "</tbody></table>"
+        '<p style="font-size:0.78em;color:#64748b;margin:8px 0 0 0">'
+        "Lista de seguimiento (umbrales: propiedad WMAPE&gt;30% o |bias|&gt;10%; "
+        "segmento WMAPE&gt;35% o |bias|&gt;10%). Es ayuda de lectura, no un gate.</p>"
+    )
+
 def _img_tag(b64: str | None, alt: str) -> str:
     if not b64:
         return f'<p class="muted">— {alt}: sin datos en esta corrida.</p>'
@@ -1433,6 +1547,10 @@ def generate_visual_report(
     benchmark_bands: dict | None = None,
     tracking_signal_alert: float | None = None,
     track_record: list[dict] | None = None,
+    segment_forecast: pd.DataFrame | None = None,
+    segment_accuracy: pd.DataFrame | None = None,
+    revenue_metrics: dict | None = None,
+    watchlist: list[dict] | None = None,
     run_id: str | None = None,
     run_mode: str | None = None,
     title: str = "Room Nights Forecast Engine",
@@ -1596,6 +1714,53 @@ def generate_visual_report(
         _card("Pickup", _chart_pickup(forecast)),
     ]
 
+    # ---- segmento y revenue: el desglose que explica el total
+    revenue_extra = ""
+    if revenue_metrics:
+        _g = revenue_metrics.get("global") or {}
+        if _g:
+            _w = float(_g.get("wmape", float("nan")))
+            _b = float(_g.get("bias", float("nan")))
+            _n = int(_g.get("n_obs", 0) or 0)
+            revenue_extra = (
+                '<p style="font-size:0.8em;color:#64748b;margin:6px 0 0 0">'
+                f"WMAPE revenue {_w:.1%} · bias {_b:+.1%} · n={_n}</p>"
+            )
+    revenue_img = _chart_revenue(forecast)
+    _gate = (revenue_metrics or {}).get("gate") or {}
+    if _gate.get("override_applied"):
+        revenue_extra += (
+            '<p style="font-size:0.8em;color:#B45309;margin:6px 0 0 0">'
+            f"Publicación autorizada con override: {_gate.get('override_reason')}. "
+            "Los umbrales de la puerta NO se relajaron.</p>"
+        )
+    if revenue_img is None and _gate and not _gate.get("passed", False) and not _gate.get("override_applied"):
+        reasons = "; ".join(str(r) for r in (_gate.get("reasons") or [])) or "puerta no superada"
+        revenue_extra += (
+            '<p style="font-size:0.8em;color:#64748b;margin:6px 0 0 0">'
+            f"Room Revenue en modo sombra: no se publica ({reasons}).</p>"
+        )
+    segment_cards = [
+        _card(
+            "Mix por segmento", _chart_segment_mix(segment_forecast),
+            wide=True, placeholder=False,
+        ),
+        _card(
+            "Room Revenue", revenue_img, extra=revenue_extra,
+            wide=True, placeholder=False,
+        ),
+        _card(
+            "Accuracy por segmento", None,
+            extra=_table_segment_accuracy(segment_accuracy),
+            wide=True, placeholder=False,
+        ),
+        _card(
+            "Seguimiento de accuracy", None,
+            extra=_table_watchlist(watchlist),
+            wide=True, placeholder=False,
+        ),
+    ]
+
     # ---- contexto: el mundo sobre el que se entrena y el vocabulario
     contexto = [
         _card("EDA", _chart_eda(demand), wide=True),
@@ -1619,6 +1784,7 @@ def generate_visual_report(
         _group("Resumen ejecutivo", [resumen]),
         _group("Precisión", precision),
         _group("Pronóstico", forecast_cards),
+        _group("Segmento y revenue", segment_cards),
         _group("Contexto", contexto),
     ])
 

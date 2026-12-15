@@ -40,6 +40,7 @@ def add_pickup_features(
     pickup_col: str = "pickup_rn",
     lead_col: str = "lead_days",
     group_col: str | None = "property",
+    extra_group_cols: tuple[str, ...] = (),
     recent_windows: tuple[int, ...] = RECENT_WINDOWS,
     cutoff: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
@@ -60,7 +61,8 @@ def add_pickup_features(
     # ubicarse en el calendario
     out = out.loc[out[snapshot_col].notna()].copy()
 
-    sort = [group_col, date_col, snapshot_col] if group_col else [date_col, snapshot_col]
+    group_cols = ([group_col] if group_col else []) + list(extra_group_cols)
+    sort = [*group_cols, date_col, snapshot_col] if group_cols else [date_col, snapshot_col]
     out = out.sort_values(sort)
 
     def _per_key(g: pd.DataFrame) -> pd.DataFrame:
@@ -142,9 +144,9 @@ def add_pickup_features(
         res["pickup_cumulative"] = res[pickup_col].cumsum()
         return res
 
-    if group_col and date_col:
+    if group_cols and date_col:
         out = pd.concat(
-            [_per_key(g) for _, g in out.groupby([group_col, date_col], sort=False)]
+            [_per_key(g) for _, g in out.groupby([*group_cols, date_col], sort=False)]
         )
     else:
         out = _per_key(out)
@@ -152,7 +154,7 @@ def add_pickup_features(
     # ---- pickup al mismo lead (as-of por construcción: ya filtró cutoff) ----
     if lead_col in out.columns:
         stats = (
-            out.groupby([group_col, lead_col], sort=False)[pickup_col]
+            out.groupby([*group_cols, lead_col], sort=False)[pickup_col]
             .agg(
                 pickup_hist_mean_same_lead="mean",
                 pickup_hist_median_same_lead="median",
@@ -160,7 +162,7 @@ def add_pickup_features(
             )
             .reset_index()
         )
-        merge_keys = [group_col, lead_col] if group_col else [lead_col]
+        merge_keys = [*group_cols, lead_col] if group_cols else [lead_col]
         out = out.merge(stats, on=merge_keys, how="left")
     return out.sort_values(sort)
 

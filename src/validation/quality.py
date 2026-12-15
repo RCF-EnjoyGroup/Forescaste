@@ -118,7 +118,13 @@ def check_duplicates(df: pd.DataFrame, schema: SourceSchema) -> list[QualityIssu
     """
     if schema.kind is SourceKind.PICKUP:
         return []
-    dup = df.duplicated(subset=[schema.property_col, schema.date_col], keep=False)
+    subset = [schema.property_col, schema.date_col]
+    seg = schema.roles.get("segment")
+    if seg:
+        # con desglose por segmento el grano es propiedad/fecha/segmento:
+        # varias filas por fecha son legítimas, el duplicado real es del grano
+        subset.append(seg)
+    dup = df.duplicated(subset=subset, keep=False)
     return _issues(
         "duplicate_property_date", "error",
         "Registros duplicados por propiedad/fecha", dup, df, schema,
@@ -277,6 +283,9 @@ def check_duplicate_snapshots(df: pd.DataFrame, schema: SourceSchema) -> list[Qu
     if schema.kind is not SourceKind.PICKUP:
         return []
     subset = [schema.property_col, schema.date_col]
+    seg = schema.roles.get("segment")
+    if seg:
+        subset.append(seg)
     snap = schema.roles.get("snapshot")
     if snap and snap != "__derived__":
         subset.append(snap)
@@ -308,6 +317,66 @@ def check_pickup_inconsistency(df: pd.DataFrame, schema: SourceSchema) -> list[Q
     )
 
 
+def check_segment_reconciliation(df: pd.DataFrame, schema: SourceSchema) -> list[QualityIssue]:
+    """Segmento nulo o desglose descuadrado contra la fila total → error.
+
+    La fila total es la que declara el segmento ALL/TOTAL. Si el export solo
+    trae el desglose, la suma ES el total y no hay contra qué comparar; si
+    trae ambas, se exige que cuadren (spec data-ingestion).
+    """
+    seg = schema.roles.get("segment")
+    if seg is None:
+        return []
+    issues: list[QualityIssue] = []
+    values = df[seg].astype("string").str.strip()
+    issues += _issues(
+        "segment_missing", "error",
+        "Filas sin segmento de mercado", values.isna(), df, schema,
+    )
+    metric = schema.roles.get("demand") or schema.roles.get("pickup")
+    if metric is None:
+        return issues
+    upper = values.str.upper()
+    total_mask = upper.isin({"ALL", "TOTAL"}).fillna(False)
+    detail = df.loc[~total_mask]
+    total = df.loc[total_mask]
+    if total.empty or detail.empty:
+        return issues
+    keys = [schema.property_col, schema.date_col]
+    sum_detail = (
+        detail.groupby(keys, dropna=False)[metric]
+        .sum(min_count=1)
+        .rename("detail_sum")
+        .reset_index()
+    )
+    sum_total = (
+        total.groupby(keys, dropna=False)[metric]
+        .sum(min_count=1)
+        .rename("total")
+        .reset_index()
+    )
+    merged = sum_total.merge(sum_detail, on=keys, how="left")
+    merged["detail_sum"] = merged["detail_sum"].fillna(0.0)
+    tol = merged["total"].abs().fillna(0.0) * 1e-6 + 1e-6
+    mismatch = (merged["total"] - merged["detail_sum"]).abs() > tol
+    if bool(mismatch.any()):
+        bad = merged.loc[mismatch.fillna(False)]
+        gap = float((bad["total"] - bad["detail_sum"]).sum())
+        issues.append(
+            QualityIssue(
+                check="segment_total_mismatch", severity="error",
+                message=(
+                    f"Desglose por segmento descuadrado contra la fila total "
+                    f"en {len(bad)} fechas (brecha {gap:.2f})"
+                ),
+                records=len(bad),
+                properties=tuple(sorted(str(p) for p in bad[schema.property_col].dropna().unique())),
+                dates=tuple(sorted(str(pd.Timestamp(d).date()) for d in bad[schema.date_col].dropna().unique())),
+            )
+        )
+    return issues
+
+
 def check_rn_over_capacity(
     demand_df: pd.DataFrame,
     demand_schema: SourceSchema,
@@ -324,6 +393,11 @@ def check_rn_over_capacity(
     capacity[capacity_schema.date_col] = parse_dates_flexible(
         capacity[capacity_schema.date_col]
     )
+    # con desglose por segmento hay varias filas por propiedad/fecha:
+    # el cruce contra capacidad se hace sobre el total agregado
+    demand = demand.groupby(
+        [demand_schema.property_col, demand_schema.date_col], as_index=False
+    )[d_col].sum()
     merged = demand.merge(
         capacity,
         left_on=[demand_schema.property_col, demand_schema.date_col],
@@ -391,6 +465,7 @@ def validate_source(df: pd.DataFrame, schema: SourceSchema) -> list[QualityIssue
     issues += check_invalid_lead(df, schema)
     issues += check_duplicate_snapshots(df, schema)
     issues += check_pickup_inconsistency(df, schema)
+    issues += check_segment_reconciliation(df, schema)
     return issues
 
 

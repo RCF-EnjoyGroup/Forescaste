@@ -34,7 +34,7 @@ import pandas as pd
 from src.data.dates import parse_dates_flexible
 
 from src.backtesting.snapshots import clear_cache, run_backtest
-from src.config import EngineConfig, load_config
+from src.config import DEFAULT_CONFIG_PATH, EngineConfig, load_config
 from src.data.schema import SourceKind, SourceSchema, detect_schema
 from src.evaluation.breakdowns import (
     interval_coverage,
@@ -43,10 +43,11 @@ from src.evaluation.breakdowns import (
     metrics_by_lead_band,
     metrics_by_property,
     metrics_by_property_weekly,
+    metrics_by_segment,
     metrics_by_seasonality,
 )
 from src.evaluation.metrics import compute_metrics
-from src.evaluation.selection import select_per_property
+from src.evaluation.selection import select_champion, select_per_property
 from src.explainability.explainer import explain_from_importance
 from src.features.asof import AsOfBuilder, enforce_cutoff
 from src.features.calendar import add_calendar_features
@@ -65,6 +66,9 @@ from src.forecasting.constraints import (
     build_intervals,
     compute_occupancy,
 )
+from src.forecasting.adr_model import build_adr_forecast, load_rate_mix
+from src.forecasting.segment_layer import build_segment_forecasts
+from src.forecasting.segments import ALL_SEGMENT
 from src.forecasting.core import (  # re-exportados para tests/CLI
     BACKTEST_LEADS_CHEAP,
     BACKTEST_LEADS_EXPENSIVE,
@@ -96,6 +100,7 @@ from src.monitoring.accuracy_tracking import (
 )
 from src.monitoring.drift import (
     DriftAlert,
+    check_metric_drift,
     demand_drift_alerts,
     detect_outliers,
     run_drift_suite,
@@ -146,6 +151,147 @@ def _merge_keep_index(left: pd.DataFrame, right: pd.DataFrame, on: list[str]) ->
 # --------------------------------------------------------------------------
 # helpers de serialización honesta (NaN/inf → null)
 # --------------------------------------------------------------------------
+
+def _aggregate_demand_total(dem: pd.DataFrame) -> pd.DataFrame:
+    """Total diario por propiedad: suma los segmentos antes del pipeline base.
+
+    El motor de Room Nights opera el TOTAL (una fila por propiedad/fecha);
+    el desglose por segmento vive en su capa propia. Sin esta agregación,
+    features y curvas verían varias filas por fecha como si fueran días
+    distintos.
+    """
+    agg: dict[str, str] = {"room_nights": "sum"}
+    if "room_revenue" in dem.columns:
+        agg["room_revenue"] = "sum"
+    out = dem.groupby(["property", "stay_date"], as_index=False).agg(agg)
+    out["market_segment"] = ALL_SEGMENT
+    return out
+
+
+def _aggregate_pickup_total(pick: pd.DataFrame) -> pd.DataFrame:
+    """On-the-books total por (propiedad, estancia, snapshot, lead)."""
+    keys = ["property", "stay_date", "snapshot_date", "lead_days"]
+    out = pick.groupby(keys, as_index=False, dropna=False)["pickup_rn"].sum()
+    out["market_segment"] = ALL_SEGMENT
+    return out
+
+def build_accuracy_watchlist(
+    property_breakdown: pd.DataFrame | None,
+    segment_accuracy: pd.DataFrame | None,
+    *,
+    property_wmape: float = 0.30,
+    property_bias: float = 0.10,
+    segment_wmape: float = 0.35,
+    segment_bias: float = 0.10,
+) -> list[dict]:
+    """Propiedades/segmentos que requieren seguimiento explícito.
+
+    Umbrales conservadores fijados tras la validación 2026-12-09: MARINA y
+    SJOSL superan el de propiedad, Contract el de segmento. Es ayuda de
+    lectura, no un gate (los gates duros siguen en AcceptanceChecks).
+    """
+    rows: list[dict] = []
+
+    def _add(scope: str, frame: pd.DataFrame | None, wmape_thr: float, bias_thr: float, key: str) -> None:
+        if frame is None or frame.empty or key not in frame.columns:
+            return
+        for row in frame.to_dict("records"):
+            wmape = pd.to_numeric(pd.Series([row.get("wmape")]), errors="coerce").iloc[0]
+            bias = pd.to_numeric(pd.Series([row.get("bias")]), errors="coerce").iloc[0]
+            reasons: list[str] = []
+            if pd.notna(wmape) and float(wmape) > wmape_thr:
+                reasons.append(f"WMAPE {float(wmape):.1%} > {wmape_thr:.0%}")
+            if pd.notna(bias) and abs(float(bias)) > bias_thr:
+                reasons.append(f"bias {float(bias):+.1%}")
+            if reasons:
+                rows.append(
+                    {
+                        "scope": scope,
+                        "key": str(row[key]),
+                        "wmape": float(wmape) if pd.notna(wmape) else None,
+                        "bias": float(bias) if pd.notna(bias) else None,
+                        "reason": "; ".join(reasons),
+                    }
+                )
+
+    _add("property", property_breakdown, property_wmape, property_bias, "property")
+    _add("segment", segment_accuracy, segment_wmape, segment_bias, "market_segment")
+    return rows
+
+def _write_adr_shadow_detail(
+    run_dir: Path,
+    total: pd.DataFrame,
+    segments: pd.DataFrame,
+    gate: dict,
+) -> Path:
+    """Detalle RN/RR/ADR aun cuando la puerta impide publicar.
+
+    Entregable de lectura, NO uno de los 10 entregables del spec: lleva el
+    estado del gate y el sello 'shadow' en cada fila para que nadie lo
+    confunda con el dataset publicado.
+    """
+    cols = [
+        "property", "stay_date", "market_segment",
+        "final_forecast_rn", "p10_forecast", "p50_forecast", "p90_forecast",
+        "final_forecast_revenue", "p10_revenue", "p50_revenue", "p90_revenue",
+        "adr_forecast", "p10_adr", "p50_adr", "p90_adr",
+        "model_name", "revenue_model_name",
+    ]
+    frames = [f for f in (total, segments) if f is not None and not f.empty]
+    if not frames:
+        return run_dir / "rn_rr_adr_forecast.csv"
+    out = pd.concat(frames, ignore_index=True)
+    for col in cols:
+        if col not in out.columns:
+            out[col] = np.nan
+    out = out[cols].copy()
+    out["gate_passed"] = bool(gate.get("passed", False))
+    out["publication_status"] = (
+        "published" if gate.get("passed") else "shadow_not_published"
+    )
+    path = run_dir / "rn_rr_adr_forecast.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out.to_csv(path, index=False, encoding="utf-8")
+    return path
+
+def _adr_bias_factors(
+    fold_predictions: pd.DataFrame | None,
+    candidates: list[str],
+    *,
+    min_obs: int = 20,
+    shrinkage: int = 20,
+    max_rel: float = 0.15,
+) -> dict[str, float]:
+    """Factor multiplicativo de nivel por propiedad para el ADR.
+
+    Sesgo relativo = Σ(forecast − real) / Σreal sobre los folds del propio
+    ADR. El factor corrige el PUNTO antes de componer revenue; shrinkage por
+    tamaño de muestra y clip acotan la corrección.
+    """
+    if fold_predictions is None or fold_predictions.empty:
+        return {}
+    needed = {"property", "model", "forecast", "actual"}
+    if not needed <= set(fold_predictions.columns):
+        return {}
+    work = fold_predictions.loc[
+        fold_predictions["model"].isin(candidates)
+    ].copy()
+    factors: dict[str, float] = {}
+    for prop, g in work.groupby("property"):
+        a = pd.to_numeric(g["actual"], errors="coerce")
+        f = pd.to_numeric(g["forecast"], errors="coerce")
+        mask = np.isfinite(a) & np.isfinite(f) & (a > 0)
+        n = int(mask.sum())
+        if n < int(min_obs):
+            continue
+        bias = float((f[mask] - a[mask]).sum() / a[mask].sum())
+        if not np.isfinite(bias) or bias <= -1:
+            continue
+        raw = 1.0 / (1.0 + bias)
+        factor = 1.0 + (raw - 1.0) * n / (n + float(shrinkage))
+        factor = float(np.clip(factor, 1.0 - float(max_rel), 1.0 + float(max_rel)))
+        factors[str(prop)] = factor
+    return factors
 
 def _jsonable(obj: Any) -> Any:
     """Convierte NaN/inf a None para un JSON estrictamente válido."""
@@ -256,7 +402,7 @@ def _sampled_backtest(
         pick_p = pick.loc[pick["property"] == prop]
         actuals = (
             dem_p.loc[dem_p["stay_date"] <= cutoff]
-            .groupby("stay_date")["room_nights"].mean().sort_index().dropna()
+            .groupby("stay_date")["room_nights"].sum().sort_index().dropna()
         )
         if actuals.empty:
             continue
@@ -390,6 +536,10 @@ def _monitoring_block(
     metrics_source: str = "",
     previous: dict[str, Any] | None = None,
     coverage: dict[str, Any] | None = None,
+    segment_accuracy: pd.DataFrame | None = None,
+    segment_mix: dict[str, float] | None = None,
+    accuracy_watchlist: list[dict] | None = None,
+    revenue_metrics: dict | None = None,
 ) -> dict:
     """Monitoreo con estado real del registro de corridas.
 
@@ -453,6 +603,83 @@ def _monitoring_block(
     except Exception as exc:  # pragma: no cover - guard defensivo
         out["metric_drift_error"] = str(exc)
 
+    # drift por segmento y del mix (cambio add-segment-revenue-forecast):
+    # cada segmento se compara contra sí mismo en la corrida anterior, con
+    # guarda de volumen; el mix se mide como distancia de variación total.
+    try:
+        prev_seg = {
+            str(r.get("market_segment")): r
+            for r in (previous.get("segment_metrics") or [])
+            if isinstance(r, dict) and r.get("market_segment") is not None
+        }
+        min_obs = int(dict(config.segments or {}).get("min_obs", 30))
+        seg_alerts: list[DriftAlert] = []
+        if segment_accuracy is not None and not segment_accuracy.empty and prev_seg:
+            for row in segment_accuracy.to_dict("records"):
+                seg = str(row.get("market_segment"))
+                ref = prev_seg.get(seg)
+                if ref is None or int(row.get("n_obs", 0) or 0) < min_obs:
+                    continue
+                for alert in check_metric_drift(
+                    {"wmape": float(ref.get("wmape", float("nan"))),
+                     "bias": float(ref.get("bias", float("nan")))},
+                    {"wmape": float(row.get("wmape", float("nan"))),
+                     "bias": float(row.get("bias", float("nan")))},
+                ):
+                    alert.metric = f"{seg}:{alert.metric}"
+                    seg_alerts.append(alert)
+        prev_mix = {str(k): float(v) for k, v in (previous.get("segment_mix") or {}).items()}
+        if segment_mix and prev_mix:
+            cur = pd.Series(segment_mix, dtype=float)
+            ref = pd.Series(prev_mix, dtype=float).reindex(cur.index).fillna(0.0)
+            shift = float(0.5 * (cur - ref).abs().sum())
+            if shift >= 0.25:
+                sev = "alert"
+            elif shift >= 0.10:
+                sev = "warning"
+            else:
+                sev = None
+            if sev:
+                seg_alerts.append(
+                    DriftAlert(
+                        metric="segment_mix", severity=sev,
+                        message=f"Drift del mix de segmentos (distancia TV={shift:.2f})",
+                        reference=0.0, current=shift,
+                    )
+                )
+        alerts.extend(seg_alerts)
+        out["segment_drift_alerts"] = _jsonable([a.to_dict() for a in seg_alerts])
+        out["segment_drift_note"] = (
+            "segmentos con n_obs bajo el mínimo o sin referencia se declaran "
+            "no evaluables (sin alerta inventada)"
+        )
+    except Exception as exc:  # pragma: no cover - guard defensivo
+        out["segment_drift_error"] = str(exc)
+
+    # drift de ADR y de su mix (cambio model-adr-revenue): comparación REAL
+    # contra las métricas de ADR de la corrida anterior del mismo modo.
+    try:
+        prev_adr = (previous.get("adr_metrics") or {}).get("adr") or {}
+        cur_adr = (revenue_metrics or {}).get("adr") or {}
+        adr_alerts: list[DriftAlert] = []
+        if prev_adr and cur_adr:
+            for alert in check_metric_drift(
+                {
+                    "wmape": float(prev_adr.get("wmape", float("nan"))),
+                    "bias": float(prev_adr.get("bias", float("nan"))),
+                },
+                {
+                    "wmape": float(cur_adr.get("wmape", float("nan"))),
+                    "bias": float(cur_adr.get("bias", float("nan"))),
+                },
+            ):
+                alert.metric = f"adr:{alert.metric}"
+                adr_alerts.append(alert)
+        alerts.extend(adr_alerts)
+        out["adr_drift_alerts"] = _jsonable([a.to_dict() for a in adr_alerts])
+    except Exception as exc:  # pragma: no cover - guard defensivo
+        out["adr_drift_error"] = str(exc)
+
     # cobertura de banda por propiedad: una banda honesta contiene el 80%
     # nominal; la desviación por propiedad (CORIN 67%, VILLAS 93% en la
     # corrida de verificación) se alerta como miscalibración
@@ -484,6 +711,9 @@ def _monitoring_block(
 
     out["n_drift_alerts"] = len(alerts)
     out["drift_alerts"] = _jsonable([a.to_dict() for a in alerts])
+    # seguimiento reforzado (validación 2026-12-09): props/segments fuera de
+    # umbral se listan con su motivo en el manifiesto y el reporte
+    out["accuracy_watchlist"] = _jsonable(accuracy_watchlist or [])
 
     try:
         span_days = int(
@@ -626,6 +856,10 @@ def run_end_to_end(
     fold_metrics: pd.DataFrame | None = None,
     fold_predictions: pd.DataFrame | None = None,
     error_panel: pd.DataFrame | None = None,
+    segment_fold_metrics: pd.DataFrame | None = None,
+    revenue_fold_metrics: pd.DataFrame | None = None,
+    adr_fold_metrics: pd.DataFrame | None = None,
+    adr_fold_predictions: pd.DataFrame | None = None,
     eval_frame: pd.DataFrame | None = None,
     eval_models: dict[str, str] | None = None,
     backtest_cfg: dict | None = None,
@@ -714,6 +948,12 @@ def run_end_to_end(
     dem = _normalize_demand(demand, schemas["demand"])
     cap = _normalize_capacity(capacity, schemas["capacity"])
     pick = _normalize_pickup(pickup, schemas["pickup"])
+    # el pipeline base opera el TOTAL agregado; la capa de segmentos usa los
+    # frames desagregados (antes de agregar)
+    dem_segment_source = dem.copy()
+    pick_segment_source = pick.copy()
+    dem = _aggregate_demand_total(dem)
+    pick = _aggregate_pickup_total(pick)
 
     # ---------- 2. corte + as-of + leakage (suite completa)
     if cutoff is None:
@@ -1038,12 +1278,351 @@ def run_end_to_end(
     fc_table["forecast_date"] = cutoff
     fc_table["forecast_run_timestamp"] = run_ts
     fc_table["model_version"] = "0.1.0"
+    fc_table["market_segment"] = ALL_SEGMENT
 
+        # ---------- 8b. ADR modelado → Room Revenue compuesto (opt-in)
+    # ADR es target propio (no revenue directo ni revenue/RN derivado):
+    # RN publicada manda y revenue = RN publicada × ADR modelado.
+    adr_cfg = dict(config.adr or {})
+    revenue_cfg = dict(config.revenue or {})
+    revenue_enabled = bool(revenue_cfg.get("enabled") or adr_cfg.get("enabled"))
+    rate_path = str(adr_cfg.get("rate_mix_path") or "")
+    rate_path_abs = (
+        str(DEFAULT_CONFIG_PATH.parent / rate_path) if rate_path else ""
+    )
+    revenue_report: dict = {
+        "enabled": revenue_enabled,
+        "adr_enabled": bool(adr_cfg.get("enabled")),
+        "publish": bool(adr_cfg.get("publish", False)),
+        "publish_override": str(adr_cfg.get("publish_override") or "") or None,
+        "rate_mix_source": rate_path_abs if Path(rate_path_abs).exists() else None,
+        "rate_mix_missing": [] if Path(rate_path_abs).exists() else ["rate_mix"],
+    }
+    _rev_cols = [
+        "raw_forecast_revenue", "final_forecast_revenue", "p10_revenue",
+        "p50_revenue", "p90_revenue", "adr_forecast", "p10_adr", "p50_adr",
+        "p90_adr", "revenue_model_name", "revenue_model_version", "revenue_bias",
+    ]
+    if (
+        revenue_enabled
+        and "room_revenue" in history.columns
+        and history["room_revenue"].notna().any()
+    ):
+        # serie de ADR: revenue / RN agregados por propiedad y fecha (nunca
+        # promedio de ADRs), solo fechas con RN > 0
+        rev_daily = (
+            history.dropna(subset=["room_revenue"])
+            .groupby(["property", "stay_date"], as_index=False)[
+                ["room_revenue", "room_nights"]
+            ]
+            .sum()
+        )
+        rev_daily = rev_daily.loc[rev_daily["room_nights"] > 0].copy()
+        # TARGET = ADR, no revenue diario: revenue/RN agregados por fecha
+        # (nunca promedio de ADRs). Multiplicar revenue por RN daría revenue².
+        dem_adr = pd.DataFrame(
+            {
+                "property": rev_daily["property"],
+                "stay_date": rev_daily["stay_date"],
+                "room_nights": (
+                    rev_daily["room_revenue"] / rev_daily["room_nights"]
+                ),
+            }
+        )
+        # el ADR es una serie de PRECIO: la señal de pickup está en RN y
+        # mezclar escalas genera forecasts absurdos. Se restringen los
+        # candidatos a modelos de serie temporal sin books.
+        adr_candidates = [str(c) for c in (
+            adr_cfg.get("candidates") or ["seasonal_naive", "ets", "sarimax"]
+        )]
+        adr_folds = (
+            adr_fold_metrics.loc[
+                adr_fold_metrics["model"].isin(adr_candidates)
+            ].copy()
+            if adr_fold_metrics is not None and len(adr_fold_metrics)
+            else None
+        )
+        adr_default = (
+            adr_candidates[0] if champion not in adr_candidates else champion
+        )
+        if adr_folds is not None and len(adr_folds):
+            adr_default = select_champion(adr_folds, "model", "fold").champion
+        if adr_cfg.get("enabled") and adr_folds is not None and len(adr_folds):
+            adr_sel = select_per_property(
+                adr_folds,
+                global_champion=adr_default,
+                incumbent=(
+                    dict((previous_run or {}).get("adr_model_by_property") or {})
+                    if previous_run
+                    else None
+                ),
+            )
+            adr_model_by_property = {
+                p: (
+                    adr_sel.by_property.get(p, adr_default)
+                    if adr_sel.by_property.get(p, adr_default) in adr_candidates
+                    else adr_default
+                )
+                for p in props
+            }
+            revenue_report["selection_fallback"] = dict(adr_sel.property_fallback)
+        else:
+            adr_model_by_property = {p: adr_default for p in props}
+            revenue_report["selection_fallback"] = {
+                p: "sin folds de ADR: opera el baseline de precio" for p in props
+            }
+        revenue_report["candidates"] = adr_candidates
+        rate_mix = load_rate_mix(adr_cfg.get("rate_mix_path"))
+        if rate_mix is not None:
+            rate_mix = rate_mix.loc[
+                rate_mix["stay_date"] <= pd.Timestamp(cutoff)
+            ].copy()
+        adr_pred, adr_report = build_adr_forecast(
+            dem_adr,
+            pick,
+            rate_mix,
+            cutoff,
+            horizon_days,
+            curve_params,
+            holiday_cal,
+            model_by_property=adr_model_by_property,
+        )
+        revenue_report["adr_source"] = adr_report
+        adr = adr_pred[["property", "stay_date", "adr_forecast", "adr_model_name"]].rename(
+            columns={"adr_model_name": "revenue_model_name"}
+        )
+        adr["adr_forecast"] = pd.to_numeric(adr["adr_forecast"], errors="coerce").clip(lower=0.0)
+        fc_table = _merge_keep_index(fc_table, adr, ["property", "stay_date"])
+
+        # corrección de nivel del ADR con residuos de sus propios folds
+        bias_cfg = dict(adr_cfg.get("bias_correction") or {})
+        if bias_cfg.get("enabled", True):
+            factors = _adr_bias_factors(
+                adr_fold_predictions,
+                adr_candidates,
+                min_obs=int(bias_cfg.get("min_obs", 20)),
+                shrinkage=int(bias_cfg.get("shrinkage", 20)),
+                max_rel=float(bias_cfg.get("max_rel", 0.15)),
+            )
+            fc_table["adr_forecast"] = fc_table["adr_forecast"] * (
+                fc_table["property"].astype(str).map(factors).fillna(1.0)
+            )
+            revenue_report["bias_correction"] = {
+                "enabled": True,
+                "factors": factors,
+                "source": "adr_fold_residuals",
+            }
+        else:
+            revenue_report["bias_correction"] = {"enabled": False}
+
+        # banda de ADR: residuos de folds de ADR si se inyectan; si no,
+        # la escalera relativa de RN (declarada como fallback)
+        adr_scale: dict[str, float] = {}
+        if adr_fold_predictions is not None and len(adr_fold_predictions):
+            work = adr_fold_predictions.loc[
+                adr_fold_predictions["model"].isin(adr_candidates)
+            ].copy()
+            work["resid"] = work["forecast"] - work["actual"]
+            for prop, g in work.groupby("property"):
+                r = g["resid"].dropna()
+                if len(r) >= 20:
+                    lo, hi = r.quantile(0.10), r.quantile(0.90)
+                    level = max(float(abs(lo)), float(abs(hi)), 1e-6)
+                    denom = float(pd.to_numeric(g["actual"], errors="coerce").abs().mean())
+                    if denom > 0:
+                        adr_scale[str(prop)] = min(level / denom, 1.0)
+        fc_table["p50_adr"] = fc_table["adr_forecast"]
+        if adr_scale:
+            scale_s = fc_table["property"].astype(str).map(adr_scale)
+        else:
+            scale_s = (
+                fc_table["p90_forecast"] - fc_table["p10_forecast"]
+            ) / (2.0 * fc_table["p50_forecast"].replace(0, np.nan))
+        scale_s = scale_s.fillna(0.1).clip(lower=0.0, upper=1.0)
+        fc_table["p10_adr"] = (fc_table["adr_forecast"] * (1.0 - scale_s)).clip(lower=0.0)
+        fc_table["p90_adr"] = (fc_table["adr_forecast"] * (1.0 + scale_s)).clip(lower=0.0)
+        revenue_report["adr_band_source"] = (
+            "adr_fold_residuals" if adr_scale else "rn_relative_band"
+        )
+
+        # composición: RN publicada × ADR modelado; banda = producto ordenado
+        fc_table["raw_forecast_revenue"] = (
+            pd.to_numeric(fc_table["raw_forecast_rn"], errors="coerce")
+            * fc_table["adr_forecast"]
+        )
+        fc_table["final_forecast_revenue"] = (
+            pd.to_numeric(fc_table["final_forecast_rn"], errors="coerce")
+            * fc_table["adr_forecast"]
+        ).clip(lower=0.0)
+        fc_table["p50_revenue"] = fc_table["final_forecast_revenue"]
+        fc_table["p10_revenue"] = (
+            pd.to_numeric(fc_table["p10_forecast"], errors="coerce")
+            * fc_table["p10_adr"]
+        ).clip(lower=0.0)
+        fc_table["p90_revenue"] = (
+            pd.to_numeric(fc_table["p90_forecast"], errors="coerce")
+            * fc_table["p90_adr"]
+        ).clip(lower=0.0)
+        fc_table["revenue_model_version"] = "0.1.0"
+        fc_table["revenue_bias"] = np.nan
+        revenue_report.update(
+            {
+                "adr_model_by_property": adr_model_by_property,
+                "band_source": "rn_x_adr_ordered_product",
+                "composition": "final_forecast_rn * adr_forecast",
+                "n_properties": int(len(adr_model_by_property)),
+            }
+        )
+        try:
+            adr_bt, _, _ = _sampled_backtest(
+                dem_adr, pick, adr_model_by_property, cutoff,
+                {"n_stays": 2, "n_stays_expensive": 1},
+                curve_params, holiday_cal,
+            )
+            adr_bt["protocol"] = (
+                "snapshots T-90..T-1 de ADR (campeón de ADR, RN real > 0)"
+            )
+            backtest_report["adr"] = adr_bt
+        except Exception as exc:  # diagnóstico no rompe la corrida
+            backtest_report["adr"] = {"error": str(exc)}
+    else:
+        for _c in _rev_cols:
+            if _c not in fc_table.columns:
+                fc_table[_c] = np.nan
+        if revenue_enabled:
+            revenue_report["note"] = (
+                "ADR/revenue habilitados pero la fuente no trae room_revenue: "
+                "la corrida corre solo-RN y la ausencia queda declarada"
+            )
+    # ---------- 8c. capa de segmentos (opt-in, reconciliada al total)
+    # El total publicado manda; los segmentos suman exactamente a él y la
+    # brecha se declara. Con el knob apagado no hay filas extra y la corrida
+    # es la actual.
+    segment_table = pd.DataFrame()
+    segment_report: dict = {"enabled": bool(dict(config.segments or {}).get("enabled", False))}
+    if dict(config.segments or {}).get("enabled"):
+        prev_seg_models = (
+            dict((previous_run or {}).get("segment_model_by_property") or {})
+            if previous_run
+            else None
+        )
+        segment_table, segment_report = build_segment_forecasts(
+            history=dem_segment_source.loc[
+                dem_segment_source["stay_date"] <= cutoff
+            ],
+            pickup=pick_segment_source.loc[
+                pick_segment_source["snapshot_date"] <= cutoff
+            ],
+            total_forecast=fc_table,
+            cutoff=pd.Timestamp(cutoff),
+            horizon_days=horizon_days,
+            config=config,
+            champion=champion,
+            model_by_property=model_by_property,
+            curve_params=curve_params,
+            holiday_calendar=holiday_cal,
+            segment_fold_metrics=segment_fold_metrics,
+            previous_segment_models=prev_seg_models,
+        )
+    if (
+        not segment_table.empty
+        and "adr_forecast" in fc_table.columns
+        and fc_table["adr_forecast"].notna().any()
+    ):
+        # reparto del revenue por segmento con el ADR de la propiedad
+        # (declarado): la suma de segmentos conserva el revenue total.
+        _idx = fc_table.set_index(["property", "stay_date"])
+        _rev_model = _idx["revenue_model_name"]
+        _keys = pd.MultiIndex.from_frame(segment_table[["property", "stay_date"]])
+        for _c in ("adr_forecast", "p10_adr", "p90_adr"):
+            segment_table[_c] = _idx[_c].reindex(_keys).to_numpy(dtype=float)
+        segment_table["p50_adr"] = segment_table["adr_forecast"]
+        segment_table["final_forecast_revenue"] = (
+            segment_table["final_forecast_rn"] * segment_table["adr_forecast"]
+        )
+        segment_table["p50_revenue"] = segment_table["final_forecast_revenue"]
+        segment_table["p10_revenue"] = (
+            segment_table["p10_forecast"] * segment_table["p10_adr"]
+        )
+        segment_table["p90_revenue"] = (
+            segment_table["p90_forecast"] * segment_table["p90_adr"]
+        )
+        segment_table["raw_forecast_revenue"] = (
+            segment_table["raw_forecast_rn"] * segment_table["adr_forecast"]
+        )
+        segment_table["revenue_model_name"] = _rev_model.reindex(_keys).to_numpy()
+        segment_table["revenue_model_version"] = "0.1.0"
+        segment_table["revenue_bias"] = np.nan
+        segment_report["revenue_allocation"] = "adr_compartido_propiedad"
+    segment_mix: dict[str, float] = {}
+    if not segment_table.empty:
+        _mix = segment_table.groupby("market_segment")["final_forecast_rn"].sum()
+        _tot_mix = float(_mix.sum())
+        if _tot_mix > 0:
+            segment_mix = {
+                str(k): float(v) / _tot_mix for k, v in _mix.items()
+            }
+    segment_report["mix_rn"] = segment_mix
+
+    if not segment_table.empty and segment_report.get("eligible_by_property"):
+        try:
+            # backtest diagnóstico por segmento con la misma rejilla T-90..T-1
+            # y el campeón de cada segmento; los no evaluables se declaran.
+            pairs = pd.DataFrame(
+                [
+                    {"property": p, "market_segment": s}
+                    for p, segs in segment_report["eligible_by_property"].items()
+                    for s in segs
+                ]
+            )
+            if not pairs.empty:
+                s_dem = dem_segment_source.loc[
+                    dem_segment_source["stay_date"] <= cutoff
+                ].merge(pairs, on=["property", "market_segment"], how="inner").copy()
+                s_dem["property"] = (
+                    s_dem["property"].astype(str) + " || " + s_dem["market_segment"].astype(str)
+                )
+                s_pick = pick_segment_source.loc[
+                    pick_segment_source["snapshot_date"] <= cutoff
+                ].merge(pairs, on=["property", "market_segment"], how="inner").copy()
+                s_pick["property"] = (
+                    s_pick["property"].astype(str) + " || " + s_pick["market_segment"].astype(str)
+                )
+                common = sorted(set(s_dem["property"]) & set(s_pick["property"]))
+                seg_models = {
+                    k: v
+                    for k, v in (segment_report.get("model_by_segment") or {}).items()
+                    if k in common
+                }
+                if seg_models:
+                    seg_bt, _, _ = _sampled_backtest(
+                        s_dem.loc[s_dem["property"].isin(common)],
+                        s_pick.loc[s_pick["property"].isin(common)],
+                        seg_models, cutoff,
+                        {"n_stays": 2, "n_stays_expensive": 1},
+                        curve_params, holiday_cal,
+                    )
+                    seg_bt["protocol"] = (
+                        "snapshots T-90..T-1 por segmento (campeón del segmento)"
+                    )
+                    evaluated = {
+                        str(r.get("property"))
+                        for r in (seg_bt.get("by_property") or [])
+                    }
+                    seg_bt["not_evaluable"] = sorted(set(seg_models) - evaluated)
+                    backtest_report["by_segment"] = seg_bt
+        except Exception as exc:  # el backtest de segmento no rompe la corrida
+            backtest_report["by_segment"] = {"error": str(exc)}
     # ---------- 9. métricas + desgloses + cobertura de evaluación
     eval_src: pd.DataFrame | None = None
     metrics: dict[str, float] = {}
     metrics_excl_cold_start: dict[str, float] = {}
     breakdowns: dict[str, pd.DataFrame] = {}
+    revenue_metrics: dict = {}
+    adr_gate: dict = {"enabled": bool(adr_cfg.get("enabled")), "passed": False}
+    publish_revenue = False
+    segment_accuracy: pd.DataFrame | None = None
+    accuracy_watchlist: list[dict] = []
     if eval_frame is not None and not eval_frame.empty:
         missing_cols = sorted(
             {"property", "stay_date", "lead_days", "actual", "forecast"}
@@ -1059,6 +1638,9 @@ def run_end_to_end(
             a["property"] = props[0] if props else "PORTFOLIO"
         a["property"] = a["property"].astype(str).replace(config.property_aliases)
         a = a.rename(columns={"room_nights": "actual"})
+        # con desglose por segmento hay varias filas por propiedad/fecha:
+        # la evaluación del total compara contra la suma (nunca contra un segmento)
+        a = a.groupby(["property", "stay_date"], as_index=False)["actual"].sum()
         merged = fc_table.merge(
             a[["property", "stay_date", "actual"]], on=["property", "stay_date"], how="inner"
         )
@@ -1097,6 +1679,165 @@ def run_end_to_end(
         # corrida futura: la banda vive en el horizonte, que no tiene reales)
         # queda en None y el accuracy report lo documenta
         coverage = interval_coverage(eval_src)
+
+        metrics_source = (
+            "injected_backtest"
+            if eval_frame is not None
+            else ("horizon_actuals" if metrics else "none")
+        )
+        # ---- métricas de ADR/revenue con desglose y puerta de publicación
+        if (
+            "room_revenue" in dem.columns
+            and "final_forecast_revenue" in fc_table.columns
+            and fc_table["final_forecast_revenue"].notna().any()
+        ):
+            act_rev = (
+                dem.dropna(subset=["room_revenue"])
+                .groupby(["property", "stay_date"], as_index=False)["room_revenue"]
+                .sum()
+            )
+            ev = eval_src.merge(act_rev, on=["property", "stay_date"], how="inner")
+            _missing_rev = [
+                c for c in ("final_forecast_revenue", "adr_forecast", "p50_adr")
+                if c not in ev.columns
+            ]
+            if _missing_rev:
+                ev = ev.merge(
+                    fc_table[["property", "stay_date", *_missing_rev]],
+                    on=["property", "stay_date"],
+                    how="left",
+                )
+            if not ev.empty:
+                def _adr_metrics(frame: pd.DataFrame) -> dict:
+                    mask = (
+                        (pd.to_numeric(frame["actual"], errors="coerce") > 0)
+                        & frame["adr_forecast"].notna()
+                    )
+                    if not bool(mask.any()):
+                        return {"note": "sin ADR evaluable (RN real = 0)", "n_obs": 0}
+                    act_adr = (
+                        pd.to_numeric(frame.loc[mask, "room_revenue"], errors="coerce")
+                        / pd.to_numeric(frame.loc[mask, "actual"], errors="coerce")
+                    )
+                    return compute_metrics(
+                        act_adr, frame.loc[mask, "adr_forecast"]
+                    ).to_dict()
+
+                revenue_metrics = {
+                    "global": compute_metrics(
+                        ev["room_revenue"], ev["final_forecast_revenue"]
+                    ).to_dict(),
+                    "adr": _adr_metrics(ev),
+                    "by_property": [],
+                    "by_segment": [],
+                }
+                for prop, g in ev.groupby("property"):
+                    row = {
+                        "property": str(prop),
+                        **compute_metrics(
+                            g["room_revenue"], g["final_forecast_revenue"]
+                        ).to_dict(),
+                    }
+                    row["adr"] = _adr_metrics(g)
+                    revenue_metrics["by_property"].append(row)
+                if not segment_table.empty and "market_segment" in dem_segment_source.columns:
+                    seg_rev = dem_segment_source.dropna(subset=["room_revenue"]).groupby(
+                        ["property", "stay_date", "market_segment"], as_index=False
+                    )["room_revenue"].sum()
+                    seg_ev = segment_table[
+                        ["property", "stay_date", "market_segment",
+                         "final_forecast_revenue", "adr_forecast"]
+                    ].merge(
+                        seg_rev, on=["property", "stay_date", "market_segment"], how="inner"
+                    )
+                    seg_ev = seg_ev.merge(
+                        dem_segment_source.groupby(
+                            ["property", "stay_date", "market_segment"], as_index=False
+                        )["room_nights"].sum().rename(columns={"room_nights": "actual"}),
+                        on=["property", "stay_date", "market_segment"], how="left",
+                    )
+                    for seg, g in seg_ev.groupby("market_segment"):
+                        row = {
+                            "market_segment": str(seg),
+                            **compute_metrics(
+                                g["room_revenue"], g["final_forecast_revenue"]
+                            ).to_dict(),
+                        }
+                        row["adr"] = _adr_metrics(g)
+                        revenue_metrics["by_segment"].append(row)
+
+                implied = (
+                    pd.to_numeric(ev["forecast"], errors="coerce") * ev["adr_forecast"]
+                )
+                gap = (
+                    (implied - ev["final_forecast_revenue"]).abs()
+                    / ev["final_forecast_revenue"].abs().clip(lower=1.0)
+                )
+                revenue_metrics["consistency_max_rel_gap"] = (
+                    float(gap.max()) if gap.notna().any() else None
+                )
+
+                # puerta de publicación: umbrales configurados + volumen mínimo
+                _adr_w = float((revenue_metrics["adr"] or {}).get("wmape", float("nan")))
+                _rev_w = float(revenue_metrics["global"].get("wmape", float("nan")))
+                _n = int(revenue_metrics["global"].get("n_obs", 0))
+                _thr_adr = float(adr_cfg.get("adr_wmape", 0.25))
+                _thr_rev = float(adr_cfg.get("revenue_wmape", 0.15))
+                _min_obs = int(adr_cfg.get("min_obs", 30))
+                reasons = []
+                if not np.isfinite(_adr_w) or _adr_w >= _thr_adr:
+                    reasons.append(
+                        f"WMAPE ADR {_adr_w:.3f} >= {_thr_adr:.3f}"
+                        if np.isfinite(_adr_w) else "sin ADR evaluable"
+                    )
+                if not np.isfinite(_rev_w) or _rev_w >= _thr_rev:
+                    reasons.append(
+                        f"WMAPE revenue {_rev_w:.3f} >= {_thr_rev:.3f}"
+                        if np.isfinite(_rev_w) else "sin revenue evaluable"
+                    )
+                if _n < _min_obs:
+                    reasons.append(f"n_obs {_n} < {_min_obs}")
+                adr_gate = {
+                    "enabled": bool(adr_cfg.get("enabled")),
+                    "publish_configured": bool(adr_cfg.get("publish", False)),
+                    "passed": not reasons,
+                    "adr_wmape": _adr_w if np.isfinite(_adr_w) else None,
+                    "revenue_wmape": _rev_w if np.isfinite(_rev_w) else None,
+                    "thresholds": {"adr_wmape": _thr_adr, "revenue_wmape": _thr_rev},
+                    "n_obs": _n,
+                    "min_obs": _min_obs,
+                    "reasons": reasons,
+                    "metrics_source": metrics_source,
+                }
+                _override = str(adr_cfg.get("publish_override") or "")
+                adr_gate["override_applied"] = bool(_override) and not adr_gate["passed"]
+                adr_gate["override_reason"] = _override or None
+                revenue_metrics["gate"] = adr_gate
+                publish_revenue = bool(adr_cfg.get("publish")) and (
+                    bool(adr_gate.get("passed")) or bool(_override)
+                )
+        if not segment_table.empty and "market_segment" in dem_segment_source.columns:
+            # los reales por segmento viven en la fuente DESAGREGADA: dem ya
+            # está agregada al total para el pipeline base
+            seg_act = dem_segment_source.groupby(
+                ["property", "stay_date", "market_segment"], as_index=False
+            )["room_nights"].sum()
+            seg_eval = (
+                segment_table[
+                    ["property", "stay_date", "market_segment", "final_forecast_rn"]
+                ]
+                .rename(columns={"final_forecast_rn": "forecast"})
+                .merge(
+                    seg_act.rename(columns={"room_nights": "actual"}),
+                    on=["property", "stay_date", "market_segment"],
+                    how="inner",
+                )
+            )
+            if not seg_eval.empty:
+                segment_accuracy = metrics_by_segment(
+                    seg_eval,
+                    min_obs=int(dict(config.segments or {}).get("min_obs", 30)),
+                )
     else:
         coverage = None
 
@@ -1146,14 +1887,53 @@ def run_end_to_end(
         else ("horizon_actuals" if metrics else "none")
     )
 
+    # detalle RN/RR/ADR siempre disponible para lectura, con el estado del
+    # gate en cada fila (no sustituye a los entregables oficiales)
+    if revenue_enabled:
+        _write_adr_shadow_detail(run_dir, fc_table, segment_table, adr_gate)
+
+    # la puerta decide la publicación: en sombra los campos existen pero
+    # son null, con la métrica fallida declarada en el manifiesto
+    if not publish_revenue:
+        for _frame in (fc_table, segment_table):
+            if _frame is None or _frame.empty:
+                continue
+            for _c in (
+                "raw_forecast_revenue", "final_forecast_revenue", "p10_revenue",
+                "p50_revenue", "p90_revenue", "adr_forecast", "p10_adr",
+                "p50_adr", "p90_adr", "revenue_model_name",
+                "revenue_model_version", "revenue_bias",
+            ):
+                if _c in _frame.columns:
+                    _frame[_c] = np.nan
+        revenue_report["gate"] = adr_gate
+    else:
+        revenue_report["gate"] = adr_gate
+
+    # seguimiento explícito de propiedades/segmentos fuera de umbral
+    accuracy_watchlist = build_accuracy_watchlist(
+        breakdowns.get("property"), segment_accuracy
+    )
+
     # ---------- 10. Power BI + KPIs
-    forecast_final = build_forecast_table(fc_table)
-    pbi_source = forecast_final
+    # El total es la fuente de métricas/KPIs (la fila ALL): las filas por
+    # segmento NO se suman con los reales de la propiedad (doble conteo).
+    forecast_total = build_forecast_table(fc_table)
+    # modo sombra (segments.publish: false): los segmentos se calculan y se
+    # reportan en manifiesto/HTML, pero NO se publican en la tabla oficial
+    # ni en Power BI.
+    segment_publish = bool(dict(config.segments or {}).get("publish", True))
+    forecast_final = (
+        build_forecast_table(pd.concat([fc_table, segment_table], ignore_index=True))
+        if not segment_table.empty and segment_publish
+        else forecast_total
+    )
+    pbi_source = forecast_total
     if eval_src is not None:
         # reales solo cuando existen en la MISMA ventana que el pronóstico
         # (corrida futura: sin solape → actual_rn queda NaN, honesto)
         keys = eval_src[["property", "stay_date", "actual"]].drop_duplicates()
-        pbi_source = forecast_final.merge(
+        pbi_source = forecast_total.merge(
             keys, on=["property", "stay_date"], how="left"
         ).rename(columns={"actual": "actual_rn"})
 
@@ -1171,11 +1951,14 @@ def run_end_to_end(
             accuracy_frames.append(bdf)
     accuracy_pbi = pd.concat(accuracy_frames, ignore_index=True) if accuracy_frames else None
 
+    adr_by_prop = dict((revenue_report or {}).get("adr_model_by_property") or {})
+    adr_champions = sorted(set(str(v) for v in adr_by_prop.values()))
     models_pbi = benchmark.table.assign(
         model_version="0.1.0",
         is_champion=benchmark.table["model"] == champion,
         is_challenger=benchmark.table["model"] != champion,
-    )[["model", "model_version", "is_champion", "is_challenger"]].rename(
+        adr_champion=",".join(adr_champions),
+    )[["model", "model_version", "is_champion", "is_challenger", "adr_champion"]].rename(
         columns={"model": "model_name"}
     )
     powerbi = build_powerbi_dataset(
@@ -1183,14 +1966,16 @@ def run_end_to_end(
         accuracy=accuracy_pbi,
         pickup=pickup_pbi,
         models=models_pbi,
+        segment=segment_table if segment_publish else None,
     )
-    powerbi_ok = set(powerbi) == {"forecast", "accuracy", "pickup", "model"} and all(
-        not f.empty for f in powerbi.values()
+    _required_areas = {"forecast", "accuracy", "pickup", "model"}
+    powerbi_ok = _required_areas <= set(powerbi) and all(
+        not powerbi[a].empty for a in _required_areas
     )
 
     kpi_actual: pd.DataFrame | None = None
     if eval_src is not None:
-        probe = forecast_final.merge(
+        probe = forecast_total.merge(
             eval_src[["property", "stay_date"]].drop_duplicates(),
             on=["property", "stay_date"],
             how="inner",
@@ -1200,7 +1985,7 @@ def run_end_to_end(
                 columns={"actual": "room_nights"}
             )
     kpis = executive_kpis(
-        forecast_final,
+        forecast_total,
         actual=kpi_actual,
         expected_pickup_total=float(raw["expected_pickup_rn"].sum()),
     )
@@ -1245,7 +2030,7 @@ def run_end_to_end(
                     str(previous_operational.get("run_dir") or "")
                 )
                 if prev_fc is not None:
-                    forecast_rev = forecast_revision(forecast_final, prev_fc)
+                    forecast_rev = forecast_revision(forecast_total, prev_fc)
                     if forecast_rev is not None:
                         kpis["forecast_vs_previous"] = float(forecast_rev["delta"])
                         kpis["forecast_vs_previous_pct"] = float(
@@ -1289,6 +2074,10 @@ def run_end_to_end(
         metrics_source=metrics_source,
         previous=previous_run,
         coverage=coverage,
+        segment_accuracy=segment_accuracy,
+        segment_mix=segment_mix,
+        accuracy_watchlist=accuracy_watchlist,
+        revenue_metrics=revenue_metrics,
     )
 
     # expediente del forecast publicado: todas las añadas graduadas
@@ -1367,6 +2156,9 @@ def run_end_to_end(
             "cold_start_properties": _jsonable(cold_start_properties),
             "bias_correction": _jsonable(bias_report),
             "level_correction": _jsonable(level_report),
+            "segments": _jsonable(segment_report),
+            "revenue": _jsonable(revenue_report),
+            "accuracy_watchlist": _jsonable(accuracy_watchlist),
             "vintage_tracking": _jsonable(vintage_tracking),
             "forecast_revision": _jsonable(forecast_rev),
             "track_record": _jsonable(track_summary),
@@ -1396,6 +2188,8 @@ def run_end_to_end(
             "monitoring": monitoring,
         },
     )
+    if revenue_metrics:
+        revenue_report["metrics"] = revenue_metrics
     manifest_path = manifest.write(run_dir)
 
     # ---------- 12b. registro de estado entre corridas
@@ -1429,6 +2223,27 @@ def run_end_to_end(
                     interval_coverage=_jsonable(coverage_compact),
                     band_calibration=_jsonable(learned_calibration),
                     vintage_tracking=_jsonable(vintage_tracking) or {},
+                    segment_model_by_property=_jsonable(
+                        segment_report.get("model_by_segment") or {}
+                    ),
+                    revenue_model_by_property=_jsonable(
+                        revenue_report.get("model_by_property") or {}
+                    ),
+                    segment_metrics=(
+                        _jsonable(segment_accuracy.to_dict("records"))
+                        if segment_accuracy is not None
+                        else []
+                    ),
+                    revenue_metrics=_jsonable(revenue_metrics) or {},
+                    segment_catalog=_jsonable(segment_report.get("catalog") or {}),
+                    segment_mix=_jsonable(segment_mix),
+                    adr_model_by_property=_jsonable(
+                        (revenue_report or {}).get("adr_model_by_property") or {}
+                    ),
+                    adr_metrics=_jsonable(revenue_metrics) or {},
+                    rate_mix_source=str(
+                        (revenue_report or {}).get("rate_mix_source") or ""
+                    ),
                 ),
             )
         except Exception as exc:  # pragma: no cover - guard defensivo
@@ -1462,6 +2277,13 @@ def run_end_to_end(
             "by_property_weekly": _jsonable(
                 breakdowns.get("property_weekly", pd.DataFrame()).to_dict("records")
             ),
+            # desglose por segmento (guarda de volumen) y métricas de revenue
+            "by_segment": (
+                _jsonable(segment_accuracy.to_dict("records"))
+                if segment_accuracy is not None
+                else []
+            ),
+            "revenue": _jsonable(revenue_metrics) if revenue_metrics else {},
             "evaluation_coverage": _jsonable(evaluation_coverage),
             # cobertura empírica P10–P90: una banda honesta contiene el 80%
             # nominal de los reales; el desglose por propiedad/banda expone
@@ -1572,7 +2394,7 @@ def run_end_to_end(
             merged_actual = eval_src[["property", "stay_date", "actual"]].drop_duplicates(
                 subset=["property", "stay_date"]
             )
-            joined = forecast_final.reset_index(drop=True).merge(
+            joined = forecast_total.reset_index(drop=True).merge(
                 merged_actual, on=["property", "stay_date"], how="left"
             )
             if joined["actual"].notna().any():
@@ -1600,7 +2422,7 @@ def run_end_to_end(
             }
         generate_visual_report(
             run_dir,
-            forecast_final,
+            forecast_total,
             demand=dem,
             benchmark=benchmark.table,
             metrics=metrics,
@@ -1634,6 +2456,10 @@ def run_end_to_end(
                 dict(config.monitoring or {}).get("tracking_signal_alert", 4.0)
             ),
             track_record=track_record,
+            segment_forecast=segment_table,
+            segment_accuracy=segment_accuracy,
+            revenue_metrics=revenue_metrics,
+            watchlist=accuracy_watchlist,
             run_id=run_dir.name,
             run_mode=(
                 str(run_mode) if str(run_mode) in ("real", "futuro") else None

@@ -303,3 +303,58 @@ def test_per_property_backtest_respeta_capacidad_y_piso():
     caps = bt["stay_date"].map(cap_win)
     assert caps.notna().all(), "el merge de capacidad debe conectar (alias resuelto)"
     assert (bt["forecast"] <= caps + 1e-9).all()
+
+
+def test_per_property_backtest_no_duplica_reales_por_segmento():
+    """Regresión del bug 2026-12-09: reales cruzados por segmento.
+
+    Con demanda desagregada en segmentos, el backtest inyectado de la corrida
+    futura debe comparar el forecast contra el TOTAL de la propiedad: una fila
+    por propiedad/fecha y el real agregado. Antes del fix cada fecha se
+    duplicaba y el real era el RN de un solo segmento (WMAPE 246%).
+    """
+    from src.config import load_config
+    from src.data.schema import SourceKind, detect_schema
+    from src.forecasting.runner import _normalize_demand, _normalize_pickup
+
+    dem, cap, pick = _sources()
+    # partir cada fecha en 2 segmentos; la suma reproduce el total original
+    seg_dem = pd.concat(
+        [
+            dem.assign(market_segment="Transient", rooms_sold=dem["rooms_sold"] * 0.6),
+            dem.assign(market_segment="Group", rooms_sold=dem["rooms_sold"] * 0.4),
+        ],
+        ignore_index=True,
+    )
+    seg_pick = pd.concat(
+        [
+            pick.assign(market_segment="Transient", rooms_booked=pick["rooms_booked"] * 0.6),
+            pick.assign(market_segment="Group", rooms_booked=pick["rooms_booked"] * 0.4),
+        ],
+        ignore_index=True,
+    )
+    cfg = load_config(env={})
+    dem_n = _normalize_demand(
+        seg_dem, detect_schema(seg_dem, SourceKind.DEMAND, cfg.column_hints)
+    )
+    pick_n = _normalize_pickup(
+        seg_pick, detect_schema(seg_pick, SourceKind.PICKUP, cfg.column_hints)
+    )
+    cap_n = None  # foco: el cruce de reales, sin techo de capacidad
+
+    cutoff = pd.Timestamp("2026-04-30")
+    horizon = 15
+    bt = per_property_backtest(dem_n, pick_n, cutoff, horizon=horizon, cap=cap_n)
+    expected = dem_n["property"].nunique() * horizon
+    assert len(bt) == expected, (
+        f"{len(bt)} filas; se esperaban {expected} (una por propiedad/fecha)"
+    )
+    assert not bt.duplicated(["property", "stay_date"]).any()
+    total = dem.groupby("stay_date")["rooms_sold"].sum()
+    win = total.loc[
+        (total.index >= cutoff - pd.Timedelta(days=horizon - 1))
+        & (total.index <= cutoff)
+    ]
+    real_by_date = bt.set_index("stay_date")["actual"]
+    assert set(real_by_date.index) == set(win.index)
+    assert np.allclose(real_by_date.reindex(win.index), win.to_numpy())

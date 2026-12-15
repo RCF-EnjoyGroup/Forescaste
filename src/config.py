@@ -43,6 +43,9 @@ class EngineConfig:
     holidays: dict[str, Any] = field(default_factory=dict)
     benchmark: dict[str, Any] = field(default_factory=dict)
     monitoring: dict[str, Any] = field(default_factory=dict)
+    segments: dict[str, Any] = field(default_factory=dict)
+    revenue: dict[str, Any] = field(default_factory=dict)
+    adr: dict[str, Any] = field(default_factory=dict)
     log_level: str = "INFO"
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -142,6 +145,42 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         "n_folds": int(bench_cfg.get("n_folds", 4)),
     }
 
+    seg_raw = dict(data.get("segments") or {})
+    clip_raw = list(seg_raw.get("reconcile_clip") or [0.5, 2.0])
+    if len(clip_raw) != 2:
+        raise ValueError(f"segments.reconcile_clip debe tener 2 valores: {clip_raw}")
+    clip_lo, clip_hi = float(clip_raw[0]), float(clip_raw[1])
+    if not (0 < clip_lo <= clip_hi):
+        raise ValueError(f"segments.reconcile_clip inválido: {clip_raw}")
+    segments_cfg = {
+        "enabled": bool(seg_raw.get("enabled", False)),
+        "publish": bool(seg_raw.get("publish", True)),
+        "min_obs": int(seg_raw.get("min_obs", 30)),
+        "min_rn": int(seg_raw.get("min_rn", 100)),
+        "group_others": bool(seg_raw.get("group_others", True)),
+        "unknown_policy": str(seg_raw.get("unknown_policy", "others")).lower(),
+        "reconcile_clip": [clip_lo, clip_hi],
+    }
+    rev_raw = dict(data.get("revenue") or {})
+    revenue_cfg = {
+        "enabled": bool(rev_raw.get("enabled", False)),
+        "candidates": [str(c) for c in (rev_raw.get("candidates") or [])],
+    }
+    adr_raw = dict(data.get("adr") or {})
+    adr_cfg = {
+        "enabled": bool(adr_raw.get("enabled", False)),
+        "publish": bool(adr_raw.get("publish", False)),
+        "publish_override": str(adr_raw.get("publish_override") or ""),
+        "adr_wmape": float(adr_raw.get("adr_wmape", 0.25)),
+        "revenue_wmape": float(adr_raw.get("revenue_wmape", 0.15)),
+        "min_obs": int(adr_raw.get("min_obs", 30)),
+        "candidates": [str(c) for c in (
+            adr_raw.get("candidates") or ["seasonal_naive", "ets", "sarimax"]
+        )],
+        "bias_correction": dict(adr_raw.get("bias_correction") or {}),
+        "rate_mix_path": str(adr_raw.get("rate_mix_path") or ""),
+    }
+
     mon_cfg_raw = dict(data.get("monitoring") or {})
     _band_defaults = {"short": [0.07, 0.12], "mid": [0.18, 0.22], "long": [0.25, 0.30]}
     bands_raw = dict(mon_cfg_raw.get("benchmark_bands") or {})
@@ -176,6 +215,9 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         holidays=holidays_cfg,
         benchmark=benchmark_cfg,
         monitoring=monitoring_cfg,
+        segments=segments_cfg,
+        revenue=revenue_cfg,
+        adr=adr_cfg,
         log_level=str(data.get("log_level", "INFO")),
         raw=data,
     )

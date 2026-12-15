@@ -14,6 +14,49 @@ forecast:
   # Percentiles de la banda de incertidumbre (P10/P50/P90)
   percentiles: [10, 50, 90]
 
+# Segmentos de mercado y Room Revenue (cambio add-segment-revenue-forecast).
+# Decisión 2026-12-09 (corrida en sombra real-20261209-1130/1201, KB Hermes):
+# segmentos ENCENDIDOS con publicación (umbrales confirmados por la evidencia);
+# Room Revenue APAGADO para publicación hasta WMAPE revenue <15% y ADR <25%
+# en ventana de verificación (hoy 22.7% / 58.0%) — sombra vía --revenue.
+# Apagados, la corrida se comporta como antes: segmento implícito ALL y solo RN.
+segments:
+  enabled: true           # habilita el forecast por segmento
+  publish: true           # false = modo sombra (calcula y reporta, no publica)
+  min_obs: 30             # observaciones mínimas para selección propia del segmento
+  min_rn: 100             # RN mínimos para publicar métrica individual del segmento
+  group_others: true      # agrupa segmentos chicos en "Otros" para lectura
+  unknown_policy: others  # others | exclude (segmento fuera del catálogo)
+  reconcile_clip: [0.5, 2.0]  # rango del factor multiplicativo de reconciliación
+revenue:
+  enabled: false          # habilita Room Revenue como segundo target
+  candidates: []          # vacío = mismos candidatos que RN
+
+# Modelo de ADR y puerta de publicación (cambio model-adr-revenue).
+# Decisión 2026-12-14 (validación real con rate_mix.csv, adr-rate-mix-56):
+# WMAPE ADR 17.27% (<25%) y WMAPE revenue 13.25% (<15%) → puerta SUPERADA.
+# Sin override: la publicación es limpia. La fuente rate_mix.csv es obligatoria
+# para mantener estos resultados (5 de 6 propiedades usan series por tarifa).
+adr:
+  enabled: false          # habilita el modelo de ADR como target propio
+  publish: true           # poblar RR/ADR: la puerta pasa sin override
+  publish_override: ""    # sin excepción vigente
+  adr_wmape: 0.25         # WMAPE máximo de ADR en verificación
+  revenue_wmape: 0.15     # WMAPE máximo de revenue en verificación
+  min_obs: 30             # observaciones mínimas por propiedad para la puerta
+  # el ADR es una serie de PRECIO: no usar pickup (libros están en RN, no en
+  # moneda) ni ML con esa señal; solo modelos de serie temporal
+  candidates: [seasonal_naive, ets, sarimax]
+  # corrección de nivel del ADR: DESACTIVADA tras A/B 2026-12-14
+  # (por propiedad empeoró ADR 19.65%→21.85% y RR 17.11%→17.42%; el sesgo
+  # cambia de signo entre ventanas, así que no es estable)
+  bias_correction:
+    enabled: false
+    min_obs: 20
+    shrinkage: 20
+    max_rel: 0.15
+  rate_mix_path: data/rate_mix.csv  # fuente OPCIONAL de ratecode/tipo de habitación
+
 # Política de re-entrenamiento (ver spec monitoring)
 retraining:
   frequency: monthly          # daily | weekly | monthly | quarterly | never
@@ -35,6 +78,9 @@ data:
     pickup: [pickup, pickup_rn, booked_rn, current_rn, on_books, rooms_booked]
     snapshot: [snapshot_date, snap_date, forecast_date, as_of]
     lead: [lead_days, lead, anticipation_days, dias_anticipacion]
+    segment: [market_segment, market_segment_description, segment, segmento, eh_segment]
+    revenue: [room_revenue, revenue, room_income, ingresos]
+    rate: [ratecode, room_type, rate_code, tarifa, tipo_habitacion]
   # Alias de propiedad: nombres distintos entre fuentes que designan el MISMO
   # hotel (spec data-ingestion: normalización antes de cruzar fuentes).
   property_aliases:

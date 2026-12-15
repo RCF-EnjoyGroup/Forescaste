@@ -82,13 +82,21 @@ def _apply_aliases(
 
 
 def _normalize_demand(df: pd.DataFrame, schema: SourceSchema) -> pd.DataFrame:
-    out = pd.DataFrame(
-        {
-            "property": df[schema.property_col].fillna("__sin_propiedad__").astype(str),
-            "stay_date": parse_dates_flexible(df[schema.date_col]),
-            "room_nights": pd.to_numeric(df[schema.col("demand")], errors="coerce"),
-        }
+    data: dict = {
+        "property": df[schema.property_col].fillna("__sin_propiedad__").astype(str),
+        "stay_date": parse_dates_flexible(df[schema.date_col]),
+        "room_nights": pd.to_numeric(df[schema.col("demand")], errors="coerce"),
+    }
+    seg = schema.roles.get("segment")
+    data["market_segment"] = (
+        df[seg].astype("string").str.strip().fillna("Sin segmento")
+        if seg
+        else "ALL"
     )
+    rev = schema.roles.get("revenue")
+    if rev:
+        data["room_revenue"] = pd.to_numeric(df[rev], errors="coerce")
+    out = pd.DataFrame(data)
     return out.dropna(subset=["stay_date"])
 
 
@@ -125,15 +133,19 @@ def _normalize_pickup(df: pd.DataFrame, schema: SourceSchema) -> pd.DataFrame:
         snap = stay
     if lead is None:
         lead = (stay - snap).dt.days
-    out = pd.DataFrame(
-        {
-            "property": prop,
-            "stay_date": stay,
-            "snapshot_date": snap,
-            "lead_days": lead,
-            "pickup_rn": pd.to_numeric(df[schema.col("pickup")], errors="coerce"),
-        }
-    )
+    data: dict = {
+        "property": prop,
+        "stay_date": stay,
+        "snapshot_date": snap,
+        "lead_days": lead,
+        "pickup_rn": pd.to_numeric(df[schema.col("pickup")], errors="coerce"),
+    }
+    seg = schema.roles.get("segment")
+    if seg:
+        data["market_segment"] = (
+            df[seg].astype("string").str.strip().fillna("Sin segmento")
+        )
+    out = pd.DataFrame(data)
     return out.dropna(subset=["stay_date"])
 
 
@@ -148,13 +160,21 @@ def _remaining_pickup_curves(
     ``E[actual - booked | lead]``; si se entrenara con el booked acumulado
     el forecast saldría inflado (~2×).
     """
-    hist = pick.loc[pick["snapshot_date"] <= cutoff].merge(
-        demand.loc[
-            demand["stay_date"] <= cutoff, ["property", "stay_date", "room_nights"]
-        ],
-        on=["property", "stay_date"],
-        how="inner",
+    # con desglose por segmento hay varias filas por (estancia, snapshot):
+    # el booked y el real se agregan antes de cruzar (suma = total)
+    pick_tot = (
+        pick.loc[pick["snapshot_date"] <= cutoff]
+        .groupby(
+            ["property", "stay_date", "snapshot_date", "lead_days"], as_index=False
+        )["pickup_rn"]
+        .sum()
     )
+    dem_tot = (
+        demand.loc[demand["stay_date"] <= cutoff]
+        .groupby(["property", "stay_date"], as_index=False)["room_nights"]
+        .sum()
+    )
+    hist = pick_tot.merge(dem_tot, on=["property", "stay_date"], how="inner")
     hist["pickup_rn"] = hist["room_nights"] - hist["pickup_rn"]
     return hist.dropna(subset=["lead_days", "pickup_rn"])
 
@@ -176,7 +196,13 @@ def _booked_requests(
         columns=["property", "stay_date"],
     )
     grid["lead_days"] = (grid["stay_date"] - cutoff).dt.days.clip(lower=1)
-    cand = pick.merge(
+    pick_agg = (
+        pick.groupby(
+            ["property", "stay_date", "snapshot_date", "lead_days"], as_index=False
+        )["pickup_rn"]
+        .sum()
+    )
+    cand = pick_agg.merge(
         grid[["property", "stay_date", "lead_days"]].rename(
             columns={"lead_days": "lead_needed"}
         ),
@@ -205,7 +231,7 @@ def _daily_values(dem_p: pd.DataFrame, c: pd.Timestamp) -> tuple[pd.DatetimeInde
     s = (
         dem_p.loc[dem_p["stay_date"] <= c]
         .groupby("stay_date")["room_nights"]
-        .mean()
+        .sum()  # varias filas por fecha (segmentos) se suman al total
         .sort_index()
     )
     if s.empty:
@@ -285,7 +311,17 @@ def _booked_training_panel(
     ]
     if pk.empty:
         return pd.DataFrame(columns=["stay_date", "lead_days", "current_booked_rn"])
-    actuals = dem_p.loc[dem_p["stay_date"] <= c, ["property", "stay_date", "room_nights"]]
+    pk = (
+        pk.groupby(
+            ["property", "stay_date", "snapshot_date", "lead_days"], as_index=False
+        )["pickup_rn"]
+        .sum()
+    )
+    actuals = (
+        dem_p.loc[dem_p["stay_date"] <= c]
+        .groupby(["property", "stay_date"], as_index=False)["room_nights"]
+        .sum()
+    )
     panel = pk.merge(actuals, on=["property", "stay_date"], how="inner")
     panel = panel.dropna(subset=["lead_days", "pickup_rn", "room_nights"])
     panel = panel.drop_duplicates(["property", "stay_date", "lead_days"])
@@ -411,7 +447,10 @@ def _fit_pickup(
         model_name="pickup_curve", property=prop, fit_cutoff=c,
         horizon=horizon, kind="pickup",
         # nivel medio histórico: cold start por estancia (sin on-the-books)
-        level=float(hist["room_nights"].mean()) if len(hist) else 0.0,
+        level=(
+            float(hist.groupby("stay_date")["room_nights"].sum().mean())
+            if len(hist) else 0.0
+        ),
     )
     if curves.empty:
         return fitted

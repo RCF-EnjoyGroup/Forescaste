@@ -35,6 +35,14 @@ _REQUIRED_ROLES: dict[SourceKind, tuple[str, ...]] = {
     SourceKind.PICKUP: ("property", "date", "pickup", "snapshot", "lead"),
 }
 
+# Roles opcionales (cambio add-segment-revenue-forecast): sin ellos la fuente
+# sigue siendo válida (segmento implícito ALL y corrida solo-RN).
+_OPTIONAL_ROLES: dict[SourceKind, tuple[str, ...]] = {
+    SourceKind.CAPACITY: (),
+    SourceKind.DEMAND: ("segment", "revenue", "rate"),
+    SourceKind.PICKUP: ("segment",),
+}
+
 
 @dataclass(frozen=True)
 class SourceSchema:
@@ -76,6 +84,11 @@ class SourceSchema:
             out[snap] = parse_dates_flexible(out[snap])
         for role, col in self.roles.items():
             if role in ("property", "date", "snapshot") or col == "__derived__":
+                continue
+            if role in ("segment", "rate"):
+                # dimensión categórica: nunca a numérico; NA se conserva
+                # para que la validación de calidad lo reporte
+                out[col] = out[col].astype("string").str.strip()
                 continue
             out[col] = pd.to_numeric(out[col], errors="coerce")
         if self.roles.get("lead") == "__derived__":
@@ -126,6 +139,11 @@ def _normalize(name: str) -> str:
     return str(name).strip().lower().replace("-", "_").replace(" ", "_")
 
 
+def _matches_role_hints(column: str, role: str, hints: dict[str, list[str]]) -> bool:
+    """True si la columna es un candidato declarado para el rol."""
+    return _normalize(column) in {_normalize(h) for h in hints.get(role, [])}
+
+
 def detect_schema(
     df: pd.DataFrame,
     kind: SourceKind | str,
@@ -163,6 +181,13 @@ def detect_schema(
             roles[role] = candidate
             used.add(candidate)
 
+    # 1b) Roles opcionales por nombre (segmento, revenue)
+    for role in _OPTIONAL_ROLES[kind]:
+        candidate = _pick_by_hint(hints.get(role, []), [c for c in columns if c not in used])
+        if candidate is not None:
+            roles[role] = candidate
+            used.add(candidate)
+
     # 2) Heurísticas para lo que falte
     if "date" not in roles:
         for col in columns:
@@ -181,6 +206,8 @@ def detect_schema(
         for col in columns:
             if col in used or _is_date_like(df[col]) or _is_numeric(df[col]):
                 continue
+            if _matches_role_hints(col, "segment", hints):
+                continue  # el segmento nunca es la propiedad
             # string/categorical de cardinalidad razonable = candidata a propiedad
             if df[col].dtype == object or pd.api.types.is_string_dtype(df[col]):
                 nunique = df[col].nunique(dropna=True)
@@ -193,9 +220,37 @@ def detect_schema(
         for col in columns:
             if col in used or not _is_numeric(df[col]):
                 continue
+            if _matches_role_hints(col, "revenue", hints):
+                continue  # el ingreso nunca es la métrica de demanda/pickup
             roles[metric_role] = col
             used.add(col)
             break
+
+    # 2b) Heurísticas para roles opcionales (si el nombre no estaba en hints)
+    for role in _OPTIONAL_ROLES[kind]:
+        if role in roles:
+            continue
+        for col in columns:
+            if col in used:
+                continue
+            norm = _normalize(col)
+            if role == "revenue" and _is_numeric(df[col]) and (
+                "revenue" in norm or "ingreso" in norm or "income" in norm
+            ):
+                roles[role] = col
+                used.add(col)
+                break
+            if role == "segment" and not _is_numeric(df[col]) and "segment" in norm:
+                roles[role] = col
+                used.add(col)
+                break
+            if role == "rate" and (
+                "ratecode" in norm or "rate_code" in norm or "room_type" in norm
+                or "tarifa" in norm or "tipo_habitacion" in norm
+            ):
+                roles[role] = col
+                used.add(col)
+                break
 
     if kind is SourceKind.PICKUP:
         if "lead" not in roles:

@@ -48,6 +48,18 @@ class RunRecord:
     band_calibration: dict[str, float] = field(default_factory=dict)
     vintage_tracking: dict[str, Any] = field(default_factory=dict)
     config_fingerprint: str = ""
+    # cambio add-segment-revenue-forecast: campo nuevo con default →
+    # un registro previo se lee sin ellos (retrocompatible)
+    segment_model_by_property: dict[str, str] = field(default_factory=dict)
+    revenue_model_by_property: dict[str, str] = field(default_factory=dict)
+    segment_metrics: list[dict[str, Any]] = field(default_factory=list)
+    revenue_metrics: dict[str, Any] = field(default_factory=dict)
+    segment_catalog: dict[str, int] = field(default_factory=dict)
+    segment_mix: dict[str, float] = field(default_factory=dict)
+    # cambio model-adr-revenue: campos opcionales (defaults → retrocompatible)
+    adr_model_by_property: dict[str, str] = field(default_factory=dict)
+    adr_metrics: dict[str, Any] = field(default_factory=dict)
+    rate_mix_source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize(asdict(self))

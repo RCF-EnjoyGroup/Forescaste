@@ -336,6 +336,31 @@ def metrics_by_lead_band(
     return out.sort_values("lead_band").reset_index(drop=True)
 
 
+def metrics_by_segment(
+    df: pd.DataFrame,
+    segment_col: str = "market_segment",
+    actual_col: str = "actual",
+    forecast_col: str = "forecast",
+    min_obs: int = 20,
+) -> pd.DataFrame:
+    """Precisión por segmento de mercado con guarda de volumen.
+
+    Un segmento con menos de ``min_obs`` observaciones válidas no publica su
+    métrica individual: se marca ``excluded_by_volume`` y se lee en el grupo
+    ``Otros``. Nunca se inventa una métrica estable con pocas noches.
+    """
+    if df.empty or segment_col not in df.columns:
+        return pd.DataFrame()
+    work = df.copy()
+    work[segment_col] = work[segment_col].astype("string").fillna("Sin segmento")
+    out = _metrics_by(work, [segment_col], actual_col, forecast_col)
+    if out.empty:
+        return out
+    small = pd.to_numeric(out["n_obs"], errors="coerce").fillna(0) < int(min_obs)
+    out["excluded_by_volume"] = small
+    out["read_group"] = np.where(small, "Otros", out[segment_col])
+    return out.sort_values("wmape").reset_index(drop=True)
+
 def metrics_by_property(
     df: pd.DataFrame,
     property_col: str = "property",

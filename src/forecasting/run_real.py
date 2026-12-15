@@ -41,6 +41,8 @@ con los 10 entregables + manifiesto.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import argparse
 import sys
 import time
@@ -69,6 +71,7 @@ from src.forecasting.core import (
     predict_candidate,
 )
 from src.forecasting.runner import _dm_horizon_from_panel, run_end_to_end
+from src.forecasting.segments import eligible_segments
 from src.features.events import load_events
 from src.features.holidays import (
     HolidayCalendar,
@@ -163,6 +166,20 @@ def fold_cutoffs_for(
     ]
 
 
+def _wmape_or_nan(actual, pred) -> float:
+    """WMAPE del tramo, NaN si el tramo no tiene observaciones válidas.
+
+    Un segmento con pocas fechas deja vacío el tramo largo al partir por
+    lead: eso es evidencia insuficiente, no un error de la corrida.
+    """
+    if len(actual) == 0 or len(pred) == 0:
+        return float("nan")
+    try:
+        return float(compute_metrics(actual, pred).wmape)
+    except ValueError:
+        return float("nan")
+
+
 def real_fold_metrics(
     dem: pd.DataFrame, pick: pd.DataFrame, cutoff: pd.Timestamp,
     horizon: int = FOLD_HORIZON, n_folds: int = 4,
@@ -208,7 +225,7 @@ def real_fold_metrics(
             # grilla diaria COMPLETA de la propiedad: el train se recorta as-of
             # en el fit (fit_candidate filtra ≤ corte); los reales de la
             # ventana del fold viven DESPUÉS del corte del fold
-            full = dem_p.groupby("stay_date")["room_nights"].mean().sort_index()
+            full = dem_p.groupby("stay_date")["room_nights"].sum().sort_index()
             if full.empty:
                 continue
             grid = pd.date_range(full.index.min(), full.index.max(), freq="D")
@@ -252,12 +269,12 @@ def real_fold_metrics(
                 pred = per_prop[p][model].reindex(actual_by_prop[p].index).to_numpy()
                 met = compute_metrics(act, pred)
                 # desagregación por lead: wmape operativo (1-30) vs planeación (31-89)
-                met_short = compute_metrics(act[:LEAD_SPLIT], pred[:LEAD_SPLIT])
-                met_long = compute_metrics(act[LEAD_SPLIT:], pred[LEAD_SPLIT:])
+                # desagregación por lead: wmape operativo (1-30) vs planeación
                 rows.append({
                     "model": model, "fold": fi, "property": p,
                     **met.to_dict(),
-                    "wmape_short": met_short.wmape, "wmape_long": met_long.wmape,
+                    "wmape_short": _wmape_or_nan(act[:LEAD_SPLIT], pred[:LEAD_SPLIT]),
+                    "wmape_long": _wmape_or_nan(act[LEAD_SPLIT:], pred[LEAD_SPLIT:]),
                 })
             if common is not None and len(common) > 0:
                 port_pred = pd.concat(
@@ -268,12 +285,11 @@ def real_fold_metrics(
                 ).sum(axis=1)
                 pa, pp = port_actual.to_numpy(), port_pred.to_numpy()
                 met = compute_metrics(pa, pp)
-                met_short = compute_metrics(pa[:LEAD_SPLIT], pp[:LEAD_SPLIT])
-                met_long = compute_metrics(pa[LEAD_SPLIT:], pp[LEAD_SPLIT:])
                 rows.append({
                     "model": model, "fold": fi, "property": PORTFOLIO,
                     **met.to_dict(),
-                    "wmape_short": met_short.wmape, "wmape_long": met_long.wmape,
+                    "wmape_short": _wmape_or_nan(pa[:LEAD_SPLIT], pp[:LEAD_SPLIT]),
+                    "wmape_long": _wmape_or_nan(pa[LEAD_SPLIT:], pp[LEAD_SPLIT:]),
                 })
                 for d, a, f in zip(common, pa, pp):
                     errors.append(
@@ -366,8 +382,13 @@ def per_property_backtest(
     else:
         raw["forecast"] = raw["raw_forecast_rn"]
 
-    actual = dem[["property", "stay_date", "room_nights"]].rename(
-        columns={"room_nights": "actual"}
+    # con desglose por segmento hay varias filas por propiedad/fecha: el
+    # real de la evaluación es el TOTAL de la propiedad, nunca el RN de un
+    # segmento (sin esto cada fecha se duplica y el WMAPE se dispara)
+    actual = (
+        dem.groupby(["property", "stay_date"], as_index=False)["room_nights"]
+        .sum()
+        .rename(columns={"room_nights": "actual"})
     )
     merged = raw.merge(actual, on=["property", "stay_date"], how="inner")
     if merged.empty:
@@ -388,6 +409,40 @@ def per_property_backtest(
 # main
 # --------------------------------------------------------------------------
 
+
+def _segment_fold_frames(
+    dem: pd.DataFrame, pick: pd.DataFrame, cfg
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    """Frames con clave compuesta por segmento para el benchmark propio.
+
+    Solo entran los segmentos que superan la guarda de volumen; el resto
+    opera por mix (fallback declarado en el runner).
+    """
+    seg_col = "market_segment"
+    if seg_col not in dem.columns or seg_col not in pick.columns:
+        return None, None
+    min_obs = int((cfg.segments or {}).get("min_obs", 30))
+    min_rn = int((cfg.segments or {}).get("min_rn", 100))
+    pairs: list[dict] = []
+    for prop, g in dem.groupby("property", sort=True):
+        for seg in eligible_segments(g, seg_col, "room_nights", min_obs=min_obs, min_rn=min_rn):
+            pairs.append({"property": prop, seg_col: seg})
+    if not pairs:
+        return None, None
+    pairs_df = pd.DataFrame(pairs)
+    dem_seg = dem.merge(pairs_df, on=["property", seg_col], how="inner").copy()
+    dem_seg["property"] = (
+        dem_seg["property"].astype(str) + " || " + dem_seg[seg_col].astype(str)
+    )
+    pick_seg = pick.merge(pairs_df, on=["property", seg_col], how="inner").copy()
+    pick_seg["property"] = (
+        pick_seg["property"].astype(str) + " || " + pick_seg[seg_col].astype(str)
+    )
+    common = set(dem_seg["property"]) & set(pick_seg["property"])
+    return (
+        dem_seg.loc[dem_seg["property"].isin(common)],
+        pick_seg.loc[pick_seg["property"].isin(common)],
+    )
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m src.forecasting.run_real",
@@ -403,10 +458,43 @@ def main(argv: list[str] | None = None) -> int:
         "--hasta", "--until", default=None, metavar="YYYY-MM-DD",
         help="fecha final inclusive del horizonte futuro (default: 31-dic del último año con reales)",
     )
+    parser.add_argument(
+        "--segments", action="store_true",
+        help="habilita el forecast por segmento en esta corrida",
+    )
+    parser.add_argument(
+        "--shadow", action="store_true",
+        help="modo sombra: segmentos calculados y reportados, NO publicados",
+    )
+    parser.add_argument(
+        "--revenue", action="store_true",
+        help="habilita Room Revenue como segundo target en esta corrida",
+    )
     args = parser.parse_args(argv)
 
     t0 = time.time()
     cfg = load_config()
+    if args.segments or args.shadow or args.revenue:
+        cfg = replace(
+            cfg,
+            segments={
+                **cfg.segments,
+                "enabled": bool(
+                    args.segments or args.shadow or cfg.segments.get("enabled")
+                ),
+                "publish": (
+                    False if args.shadow else cfg.segments.get("publish", True)
+                ),
+            },
+            revenue={
+                **cfg.revenue,
+                "enabled": bool(args.revenue or cfg.revenue.get("enabled")),
+            },
+            adr={
+                **cfg.adr,
+                "enabled": bool(args.revenue or cfg.adr.get("enabled")),
+            },
+        )
     print("[1/5] Leyendo fuentes reales...")
     dem, cap, pick, demand_raw, capacity_raw = load_real_sources()
     max_stay = pd.Timestamp(dem["stay_date"].max())
@@ -484,6 +572,55 @@ def main(argv: list[str] | None = None) -> int:
         .mean().sort_values("wmape").round(3).to_string()
     )
 
+    # benchmarks propios de segmento y revenue (opt-in): solo con los knobs
+    # encendidos — cada uno es una pasada completa de folds sobre su serie.
+    segment_folds: pd.DataFrame | None = None
+    revenue_folds: pd.DataFrame | None = None
+    adr_folds: pd.DataFrame | None = None
+    adr_preds: pd.DataFrame | None = None
+    if (cfg.segments or {}).get("enabled"):
+        dem_seg, pick_seg = _segment_fold_frames(dem, pick, cfg)
+        if dem_seg is not None and pick_seg is not None:
+            print("[3b/5] Benchmark por segmento (solo segmentos elegibles)...")
+            segment_folds, _, _ = real_fold_metrics(
+                dem_seg, pick_seg, cutoff, horizon=fold_horizon, n_folds=n_folds,
+                curve_params=curve_params, holiday_calendar=holiday_cal,
+            )
+            print(f"      {len(segment_folds)} evaluaciones de segmento")
+        else:
+            print("      sin segmentos elegibles: solo reparto por mix")
+    if (cfg.revenue or {}).get("enabled") and "room_revenue" in dem.columns:
+        print("[3c/5] Benchmark de Room Revenue...")
+        rev_daily = (
+            dem.dropna(subset=["room_revenue"])
+            .groupby(["property", "stay_date"], as_index=False)[
+                ["room_revenue", "room_nights"]
+            ]
+            .sum()
+        )
+        rev_daily = rev_daily.loc[rev_daily["room_nights"] > 0].copy()
+        # target de ADR = revenue/RN de cada fecha, no revenue diario
+        dem_rev = pd.DataFrame(
+            {
+                "property": rev_daily["property"],
+                "stay_date": rev_daily["stay_date"],
+                "room_nights": (
+                    rev_daily["room_revenue"] / rev_daily["room_nights"]
+                ),
+            }
+        )
+        revenue_folds, _, _ = real_fold_metrics(
+            dem_rev, pick, cutoff, horizon=fold_horizon, n_folds=n_folds,
+            curve_params=curve_params, holiday_calendar=holiday_cal,
+        )
+        print(f"      {len(revenue_folds)} evaluaciones de revenue")
+        if (cfg.adr or {}).get("enabled"):
+            print("[3d/5] Benchmark de ADR...")
+            adr_folds, _, adr_preds = real_fold_metrics(
+                dem_rev, pick, cutoff, horizon=fold_horizon, n_folds=n_folds,
+                curve_params=curve_params, holiday_calendar=holiday_cal,
+            )
+            print(f"      {len(adr_folds)} evaluaciones de ADR")
     eval_frame: pd.DataFrame | None = None
     eval_models: dict[str, str] | None = None
     if args.futuro:
@@ -579,6 +716,10 @@ def main(argv: list[str] | None = None) -> int:
         fold_metrics=folds,
         fold_predictions=fold_predictions,
         error_panel=error_panel,
+        segment_fold_metrics=segment_folds,
+        revenue_fold_metrics=revenue_folds,
+        adr_fold_metrics=adr_folds,
+        adr_fold_predictions=adr_preds,
         eval_frame=eval_frame,
         eval_models=eval_models,
         registry_path=registry_path,

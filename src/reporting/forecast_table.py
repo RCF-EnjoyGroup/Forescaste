@@ -35,6 +35,18 @@ REQUIRED_COLUMNS = [
     "forecast_run_timestamp",
 ]
 
+# Contrato de segmento y revenue (cambio add-segment-revenue-forecast):
+# la tabla construida siempre incluye market_segment y, cuando la corrida
+# tiene datos de ingreso, las columnas de revenue. La validación las revisa
+# SOLO si están presentes (una tabla armada a mano sin ellas sigue siendo
+# válida para el contrato core de Room Nights).
+SEGMENT_COLUMNS = ["market_segment", "segment_rn_share"]
+REVENUE_COLUMNS = [
+    "raw_forecast_revenue", "final_forecast_revenue", "p10_revenue",
+    "p50_revenue", "p90_revenue", "adr_forecast", "revenue_model_name",
+    "revenue_model_version", "revenue_bias",
+]
+
 # columnas extendidas (solo cuando la información lo permite)
 EXTENDED_COLUMNS = [
     "historical_same_day_rn",
@@ -60,14 +72,22 @@ def build_forecast_table(df: pd.DataFrame) -> pd.DataFrame:
     if "stay_date" in out.columns:
         out["stay_date"] = parse_dates_flexible(out["stay_date"])
 
+    if "market_segment" not in out.columns:
+        out["market_segment"] = "ALL"
+    else:
+        out["market_segment"] = out["market_segment"].fillna("ALL")
     missing = [c for c in REQUIRED_COLUMNS if c not in out.columns]
     for col in missing:
         out[col] = np.nan
 
     present_extended = [c for c in EXTENDED_COLUMNS if c in df.columns]
+    present_contract = [c for c in SEGMENT_COLUMNS + REVENUE_COLUMNS if c in out.columns]
     out["_missing_required"] = ",".join(missing) if missing else ""
     out["_present_extended"] = ",".join(present_extended)
-    return out[REQUIRED_COLUMNS + present_extended + ["_missing_required", "_present_extended"]]
+    return out[
+        REQUIRED_COLUMNS + present_contract + present_extended
+        + ["_missing_required", "_present_extended"]
+    ]
 
 
 def validate_forecast_table(table: pd.DataFrame) -> list[str]:
@@ -82,7 +102,7 @@ def validate_forecast_table(table: pd.DataFrame) -> list[str]:
 
     # nulos en columnas obligatorias no-nulas (excepto intervalos si el modelo no los tiene)
     always_required = [
-        "property", "stay_date", "forecast_date", "lead_days",
+        "property", "market_segment", "stay_date", "forecast_date", "lead_days",
         "capacity", "raw_forecast_rn", "final_forecast_rn",
         "model_name", "forecast_run_timestamp",
     ]
@@ -91,25 +111,72 @@ def validate_forecast_table(table: pd.DataFrame) -> list[str]:
             n = int(table[col].isna().sum())
             problems.append(f"columna obligatoria con {n} nulos: {col}")
 
-    # invariantes numéricas: piso de booked + techo de capacidad
+    has_segment = "market_segment" in table.columns
+    total = (
+        table.loc[table["market_segment"] == "ALL"] if has_segment else table
+    )
+
+    # invariantes numéricas (fila total): piso de booked + techo de capacidad
     if {"raw_forecast_rn", "capacity", "final_forecast_rn"} <= set(table.columns):
-        raw = pd.to_numeric(table["raw_forecast_rn"], errors="coerce")
-        cap = pd.to_numeric(table["capacity"], errors="coerce")
-        fin = pd.to_numeric(table["final_forecast_rn"], errors="coerce")
-        if "current_booked_rn" in table.columns:
-            booked = pd.to_numeric(table["current_booked_rn"], errors="coerce")
+        cap_all = pd.to_numeric(table["capacity"], errors="coerce")
+        fin_all = pd.to_numeric(table["final_forecast_rn"], errors="coerce")
+        if not (fin_all <= cap_all + 1e-9).all():
+            problems.append("final_forecast_rn excede la capacidad")
+        raw = pd.to_numeric(total["raw_forecast_rn"], errors="coerce")
+        cap = pd.to_numeric(total["capacity"], errors="coerce")
+        fin = pd.to_numeric(total["final_forecast_rn"], errors="coerce")
+        if "current_booked_rn" in total.columns:
+            booked = pd.to_numeric(total["current_booked_rn"], errors="coerce")
             # NaN en booked → sin piso → esperado = min(raw, cap)
             has_booked = np.isfinite(booked)
             floored = np.where(has_booked, np.maximum(raw, booked), raw)
             esperado = np.minimum(floored, cap)
         else:
             esperado = np.minimum(raw, cap)
-        if not (fin <= cap + 1e-9).all():
-            problems.append("final_forecast_rn excede la capacidad")
         if not np.allclose(fin, esperado, equal_nan=True):
             problems.append(
                 "final_forecast_rn no coincide con min(max(raw, booked), capacity)"
             )
+
+    # la suma de segmentos reconcilia con la fila total de cada fecha
+    if has_segment and {"property", "stay_date", "final_forecast_rn"} <= set(table.columns):
+        rows = table.loc[table["market_segment"] != "ALL"]
+        if not rows.empty:
+            keys = ["property", "stay_date"]
+            tot = (
+                total.drop_duplicates(keys)
+                .set_index(keys)["final_forecast_rn"]
+                .rename("total")
+            )
+            segs = rows.groupby(keys)["final_forecast_rn"].sum().rename("segmentos")
+            joined = pd.concat([tot, segs], axis=1)
+            tol = joined["total"].abs().clip(lower=1.0) * 1e-6
+            bad = (joined["total"] - joined["segmentos"]).abs() > tol
+            if bool(bad.fillna(True).any()):
+                problems.append(
+                    f"segmentos no reconcilian con el total en {int(bad.fillna(True).sum())} fechas"
+                )
+
+    # contrato de revenue: banda monotónica y ADR consistente con el punto
+    if {"p10_revenue", "p50_revenue", "p90_revenue"} <= set(table.columns):
+        p10 = pd.to_numeric(table["p10_revenue"], errors="coerce")
+        p50 = pd.to_numeric(table["p50_revenue"], errors="coerce")
+        p90 = pd.to_numeric(table["p90_revenue"], errors="coerce")
+        mono = (p10 <= p50 + 1e-9) & (p50 <= p90 + 1e-9)
+        if bool(((~mono) & p10.notna() & p50.notna() & p90.notna()).any()):
+            problems.append("banda de revenue no monotónica (p10 <= p50 <= p90)")
+        if {"adr_forecast", "final_forecast_revenue", "final_forecast_rn"} <= set(table.columns):
+            adr = pd.to_numeric(table["adr_forecast"], errors="coerce")
+            rev = pd.to_numeric(table["final_forecast_revenue"], errors="coerce")
+            rn = pd.to_numeric(table["final_forecast_rn"], errors="coerce")
+            implied = adr * rn
+            bad = rev.notna() & adr.notna() & (rn > 0) & (
+                (implied - rev).abs() > rev.abs().clip(lower=1.0) * 1e-6
+            )
+            if bool(bad.any()):
+                problems.append(
+                    f"ADR inconsistente con revenue/RN en {int(bad.sum())} filas"
+                )
     return problems
 
 
@@ -131,6 +198,7 @@ POWERBI_AREAS = {
     "forecast": [
         "property", "stay_date", "final_forecast_rn", "actual_rn",
         "variance", "variance_pct", "forecast_occupancy", "capacity",
+        "final_forecast_revenue", "adr_forecast",
     ],
     "accuracy": [
         "property", "stay_date", "lead_band", "mape", "wmape", "mae",
@@ -140,8 +208,14 @@ POWERBI_AREAS = {
         "property", "stay_date", "current_booked_rn", "expected_pickup_rn",
         "pickup_pct", "lead_days",
     ],
+    "segment": [
+        "property", "stay_date", "market_segment", "final_forecast_rn",
+        "segment_rn_share", "segment_mix_rn", "final_forecast_revenue",
+        "segment_mix_revenue", "model_name",
+    ],
     "model": [
         "model_name", "model_version", "is_champion", "is_challenger",
+        "adr_champion",
     ],
 }
 
@@ -151,9 +225,17 @@ def build_powerbi_dataset(
     accuracy: pd.DataFrame | None = None,
     pickup: pd.DataFrame | None = None,
     models: pd.DataFrame | None = None,
+    segment: pd.DataFrame | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """9.3 — Cuatro tablas planas, una por área del dashboard."""
+    """9.3 — Tablas planas, una por área del dashboard.
+
+    El área forecast se queda en el total (fila ALL): sumar el desglose por
+    segmento duplicaría las Room Nights. El desglose vive en el área
+    segment, con su mix calculado sobre las propias filas del segmento.
+    """
     fc = forecast.copy()
+    if "market_segment" in fc.columns:
+        fc = fc.loc[fc["market_segment"] == "ALL"].copy()
     if "stay_date" in fc.columns:
         fc["stay_date"] = parse_dates_flexible(fc["stay_date"]).dt.strftime("%Y-%m-%d")
 
@@ -193,7 +275,32 @@ def build_powerbi_dataset(
     out["pickup"] = _area_frame(pick, POWERBI_AREAS["pickup"])
 
     out["model"] = _area_frame(models, POWERBI_AREAS["model"])
+    if segment is not None:
+        out["segment"] = _segment_area(segment)
     return out
+
+
+def _segment_area(segment: pd.DataFrame | None) -> pd.DataFrame:
+    """Área segmento del dashboard: mix RN/revenue por fila de segmento."""
+    cols = POWERBI_AREAS["segment"]
+    if segment is None or segment.empty:
+        return pd.DataFrame(columns=cols)
+    out = segment.copy()
+    if "market_segment" in out.columns:
+        out = out.loc[out["market_segment"] != "ALL"].copy()
+    if "stay_date" in out.columns:
+        out["stay_date"] = parse_dates_flexible(out["stay_date"]).dt.strftime("%Y-%m-%d")
+    keys = [c for c in ("property", "stay_date") if c in out.columns]
+    if keys and "final_forecast_rn" in out.columns:
+        tot = out.groupby(keys)["final_forecast_rn"].transform("sum")
+        out["segment_mix_rn"] = out["final_forecast_rn"] / tot.replace(0, np.nan)
+    if keys and "final_forecast_revenue" in out.columns:
+        totr = out.groupby(keys)["final_forecast_revenue"].transform("sum")
+        out["segment_mix_revenue"] = out["final_forecast_revenue"] / totr.replace(0, np.nan)
+    for c in cols:
+        if c not in out.columns:
+            out[c] = np.nan
+    return out[cols]
 
 
 def _area_frame(df: pd.DataFrame | None, columns: list[str]) -> pd.DataFrame:
@@ -220,7 +327,10 @@ def executive_kpis(
     previous_forecast: pd.DataFrame | None = None,
     expected_pickup_total: float | None = None,
 ) -> dict[str, float]:
-    """Los 7 KPIs del spec (Forecast Room Nights … Forecast vs Previous)."""
+    """Los KPIs del spec: los 7 de RN + room revenue, ADR y RevPAR."""
+    if "market_segment" in forecast.columns:
+        # el total es la fila ALL: sumar segmentos duplicaría las RN
+        forecast = forecast.loc[forecast["market_segment"] == "ALL"]
     fc = pd.to_numeric(forecast["final_forecast_rn"], errors="coerce")
 
     kpis: dict[str, float] = {}
@@ -237,6 +347,26 @@ def executive_kpis(
     else:
         kpis["forecast_occupancy"] = float("nan")
         kpis["capacity_utilization"] = float("nan")
+
+    # Room Revenue / ADR / RevPAR (null si el target de revenue está apagado)
+    rev = (
+        pd.to_numeric(forecast["final_forecast_revenue"], errors="coerce")
+        if "final_forecast_revenue" in forecast.columns
+        else None
+    )
+    if rev is not None and rev.notna().any():
+        kpis["forecast_room_revenue"] = float(rev.sum())
+        kpis["adr"] = float(rev.sum() / fc.sum()) if fc.sum() else float("nan")
+        cap_sum = (
+            pd.to_numeric(forecast["capacity"], errors="coerce").sum()
+            if "capacity" in forecast.columns
+            else 0.0
+        )
+        kpis["revpar"] = float(rev.sum() / cap_sum) if cap_sum else float("nan")
+    else:
+        kpis["forecast_room_revenue"] = float("nan")
+        kpis["adr"] = float("nan")
+        kpis["revpar"] = float("nan")
 
     # Accuracy WMAPE / MAE / Bias cuando hay reales
     if actual is not None and not actual.empty:

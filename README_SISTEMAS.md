@@ -2,9 +2,13 @@
 
 **Para:** equipo de sistemas / base de datos
 **Proyecto:** Pronóstico de Room Nights — Enjoy Costa Rica
-**Versión:** 2026-11-17 (v0.6.0)
+**Versión:** 2026-12-09 (v0.7.0)
 
-> v0.6.0 — los segmentos no operativos (`Complimentary`) se excluyen en la
+> v0.7.0 — la exportación incorpora `market_segment` (mapeo de
+> `enjoy_segment`) en demanda y pickup, y el motor consume `room_revenue` como
+> segundo target (cambio `add-segment-revenue-forecast`). `market_segment` es
+> opcional para el motor (sin él usa el segmento implícito `ALL`), pero es
+> obligatorio para el forecast por segmento. v0.6.0 — los segmentos no operativos (`Complimentary`) se excluyen en la
 > extracción, en demanda y pickup por igual (anti-join contra
 > `enjoy_segment`; ver Notas 7). v0.5.0 — sincronizado con el código: rutas
 > reales de `config.yaml` (`data.sources`), comando de ejecución
@@ -34,9 +38,11 @@ Exportar como **`demand_daily.csv`**:
 SELECT
     f.property,
     f.stay_date,
+    COALESCE(seg.market_segment_description, 'Sin mapeo') AS market_segment,
     SUM(f.rooms) AS rooms_sold,
     SUM(CAST(REPLACE(f.room_revenue, ',', '.') AS DOUBLE PRECISION)) AS room_revenue
 FROM staging.enjoy_fac_hotel AS f
+LEFT JOIN enjoy_segment AS seg ON seg.eh_segment = f.eh_segment
 WHERE f.snap_flag = 0
   AND f.property_type not like 'MARINA'
   AND COALESCE(f.ratecode, '') NOT IN ('SYSTEM_ADJUST')
@@ -49,8 +55,8 @@ WHERE f.snap_flag = 0
       WHERE s.eh_segment = f.eh_segment
         AND s.market_segment_description = 'Complimentary'
   )
-GROUP BY f.property, f.stay_date
-ORDER BY f.property, f.stay_date;
+GROUP BY f.property, f.stay_date, COALESCE(seg.market_segment_description, 'Sin mapeo')
+ORDER BY f.property, f.stay_date, market_segment;
 ```
 
 ### Query 2 — Reservas en libros por anticipación (el PICKUP)
@@ -61,9 +67,11 @@ Exportar como **`pickup_by_lead.csv`**:
 SELECT
     f.property,
     f.stay_date,
+    COALESCE(seg.market_segment_description, 'Sin mapeo') AS market_segment,
     (f.stay_date - f.snapshotdate) AS lead_days,
     SUM(f.rooms) AS rooms_booked
 FROM staging.enjoy_fac_hotel AS f
+LEFT JOIN enjoy_segment AS seg ON seg.eh_segment = f.eh_segment
 WHERE f.snap_flag = 1
   AND f.property_type not like 'MARINA'
   AND f.rooms IS NOT NULL
@@ -75,8 +83,8 @@ WHERE f.snap_flag = 1
       WHERE s.eh_segment = f.eh_segment
         AND s.market_segment_description = 'Complimentary'
   )
-GROUP BY f.property, f.stay_date, (f.stay_date - f.snapshotdate)
-ORDER BY f.property, f.stay_date, lead_days;
+GROUP BY f.property, f.stay_date, COALESCE(seg.market_segment_description, 'Sin mapeo'), (f.stay_date - f.snapshotdate)
+ORDER BY f.property, f.stay_date, lead_days, market_segment;
 ```
 
 > **Cadencia histórica de snapshots**: desde 2024 la base captura snapshots
@@ -135,6 +143,100 @@ evento con `property` asignada solo afecta a esa propiedad.
 
 ---
 
+### Fuente 5 (OPCIONAL) — Mezcla tarifaria para ADR
+
+Exportar como `data/rate_mix.csv` (ruta configurable en `config.yaml` →
+`adr.rate_mix_path`). Solo se usa para el modelo de ADR; **sin este archivo el
+motor funciona igual** y declara la fuente ausente en el manifiesto.
+
+```
+property,stay_date,market_segment,ratecode,room_type,rooms_sold,room_revenue
+CORIN,2026-01-01,Transient,BAR,STD,12,2400.00
+CORIN,2026-01-01,Group,GROUP,STD,30,3600.00
+```
+
+| Regla | Detalle |
+|---|---|
+| Columnas | `property`, `stay_date`, `market_segment`, `ratecode` **o** `room_type`, `rooms_sold`, `room_revenue` |
+| Grano | propiedad × fecha de estancia × segmento × tarifa/tipo de habitación |
+| Fechas | `YYYY-MM-DD` o `DD/MM/YYYY` (mismo parser que demanda) |
+| Suma | `Σ rooms_sold` y `Σ room_revenue` por propiedad/fecha/segmento DEBEN cuadrar con `demand_daily.csv` |
+| Ratecodes sin mapeo | agrupar en `Otros` (política `segments.unknown_policy`); nunca descartar RN |
+| Complimentary | excluido con la misma regla anti-join que demanda y pickup |
+
+### Query 5 — Mezcla tarifaria para ADR
+
+Exportar como **`rate_mix.csv`**. Misma población que Query 1 (mismo anti-join
+y exclusiones), con `ratecode` en el grano:
+
+```sql
+SELECT
+    f.property,
+    f.stay_date,
+    COALESCE(seg.market_segment_description, 'Sin mapeo') AS market_segment,
+    COALESCE(NULLIF(TRIM(f.ratecode), ''), 'Sin tarifa') AS ratecode,
+    SUM(f.rooms) AS rooms_sold,
+    SUM(CAST(REPLACE(f.room_revenue, ',', '.') AS DOUBLE PRECISION)) AS room_revenue
+FROM staging.enjoy_fac_hotel AS f
+LEFT JOIN enjoy_segment AS seg ON seg.eh_segment = f.eh_segment
+WHERE f.snap_flag = 0
+  AND f.property_type NOT LIKE 'MARINA'
+  AND COALESCE(f.ratecode, '') NOT IN ('SYSTEM_ADJUST')
+  AND f.rooms IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enjoy_segment AS s
+      WHERE s.eh_segment = f.eh_segment
+        AND s.market_segment_description = 'Complimentary'
+  )
+GROUP BY f.property, f.stay_date,
+         COALESCE(seg.market_segment_description, 'Sin mapeo'),
+         COALESCE(NULLIF(TRIM(f.ratecode), ''), 'Sin tarifa')
+ORDER BY f.property, f.stay_date, market_segment, ratecode;
+```
+
+Si la tabla tiene `room_type` y se quiere exportar también, añadir
+`COALESCE(NULLIF(TRIM(f.room_type), ''), 'Sin tipo') AS room_type` al `SELECT`
+y al `GROUP BY`. El motor usa `ratecode` **o** `room_type`; si hay ambos, usa
+`ratecode` por prioridad de hint.
+
+**Verificación obligatoria antes de entregar el archivo** (debe dar 0 filas):
+
+```sql
+WITH q1 AS (
+    SELECT f.property, f.stay_date,
+           COALESCE(seg.market_segment_description, 'Sin mapeo') AS market_segment,
+           SUM(f.rooms) AS rooms_sold,
+           SUM(CAST(REPLACE(f.room_revenue, ',', '.') AS DOUBLE PRECISION)) AS room_revenue
+    FROM staging.enjoy_fac_hotel AS f
+    LEFT JOIN enjoy_segment AS seg ON seg.eh_segment = f.eh_segment
+    WHERE f.snap_flag = 0
+      AND f.property_type NOT LIKE 'MARINA'
+      AND COALESCE(f.ratecode, '') NOT IN ('SYSTEM_ADJUST')
+      AND f.rooms IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM enjoy_segment AS s
+          WHERE s.eh_segment = f.eh_segment
+            AND s.market_segment_description = 'Complimentary'
+      )
+    GROUP BY 1, 2, 3
+), q5 AS (
+    SELECT property, stay_date, market_segment,
+           SUM(rooms_sold) AS rooms_sold,
+           SUM(room_revenue) AS room_revenue
+    FROM rate_mix
+    GROUP BY 1, 2, 3
+)
+SELECT q1.property, q1.stay_date, q1.market_segment,
+       q1.rooms_sold AS rn_q1, q5.rooms_sold AS rn_q5,
+       q1.room_revenue AS rev_q1, q5.room_revenue AS rev_q5
+FROM q1
+FULL OUTER JOIN q5 USING (property, stay_date, market_segment)
+WHERE COALESCE(q1.rooms_sold, 0) <> COALESCE(q5.rooms_sold, 0)
+   OR ABS(COALESCE(q1.room_revenue, 0) - COALESCE(q5.room_revenue, 0)) > 0.01;
+```
+
+---
 ## Formato de exportación
 
 | Regla | Detalle |
@@ -148,8 +250,8 @@ evento con `property` asignada solo afecta a esa propiedad.
 **Columnas esperadas por archivo:**
 
 ```
-demand_daily.csv   → property, stay_date, rooms_sold, room_revenue
-pickup_by_lead.csv → property, stay_date, lead_days, rooms_booked
+demand_daily.csv   → property, stay_date, market_segment, rooms_sold, room_revenue
+pickup_by_lead.csv → property, stay_date, market_segment, lead_days, rooms_booked
 capacity_daily.csv → property, business_date, available_rooms
 events.csv (opcional) → event_name, event_date, property (opcional)
 ```
