@@ -7,7 +7,7 @@
 > v0.8.0 — se documenta la Fuente 5 opcional (`rate_mix.csv`, Query 5) en el
 > resumen, el formato, la ubicación, la cadencia y el checklist. Solo la usa el
 > modelo de ADR/Revenue (`revenue.enabled` / `adr.enabled` en `config.yaml`,
-> hoy apagados): **no cambia el forecast de Room Nights**.
+> encendidos por defecto desde 2026-12-15): **no cambia el forecast de Room Nights**.
 > v0.7.0 — la exportación incorpora `market_segment` (mapeo de
 > `enjoy_segment`) en demanda y pickup, y el motor consume `room_revenue` como
 > segundo target (cambio `add-segment-revenue-forecast`). `market_segment` es
@@ -36,7 +36,7 @@ tarifaria (`rate_mix.csv`, Query 5, solo para ADR/Revenue).
 | Query 2 | `pickup_by_lead.csv` | base (SQL) | Sí | Reservas en libros por anticipación |
 | Query 3 | `capacity_daily.csv` | base (SQL) | Sí | Techo de capacidad / ocupación |
 | Fuente 4 | `events.csv` | negocio (manual) | No | Eventos privados conocidos por adelantado |
-| Query 5 | `rate_mix.csv` | base (SQL) | No | Modelo de ADR/Revenue por tarifa (solo si está activado) |
+| Query 5 | `rate_mix.csv` | base (SQL) | Recomendado | Modelo de ADR/Revenue por tarifa (activado por defecto) |
 
 ---
 

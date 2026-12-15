@@ -33,9 +33,9 @@ data/
 └── rate_mix.csv         # OPCIONAL: mezcla tarifaria → solo ADR/Revenue (adr.rate_mix_path)
 ```
 
-`rate_mix.csv` solo se lee cuando el modelo de ADR/Revenue está activado
-(`revenue.enabled` / `adr.enabled` en `config.yaml`, o `--revenue`); no
-interviene en el forecast de Room Nights.
+`rate_mix.csv` lo lee el modelo de ADR/Revenue (`revenue.enabled` /
+`adr.enabled` en `config.yaml`, encendidos por defecto desde 2026-12-15: cada
+corrida calcula RN, RR y ADR); no interviene en el forecast de Room Nights.
 
 El contrato exacto de exportación (queries SQL para Sistemas, formato,
 cadencia y checklist de verificación) está en

@@ -17,9 +17,10 @@ forecast:
 # Segmentos de mercado y Room Revenue (cambio add-segment-revenue-forecast).
 # Decisión 2026-12-09 (corrida en sombra real-20261209-1130/1201, KB Hermes):
 # segmentos ENCENDIDOS con publicación (umbrales confirmados por la evidencia);
-# Room Revenue APAGADO para publicación hasta WMAPE revenue <15% y ADR <25%
-# en ventana de verificación (hoy 22.7% / 58.0%) — sombra vía --revenue.
-# Apagados, la corrida se comporta como antes: segmento implícito ALL y solo RN.
+# Room Revenue y ADR ENCENDIDOS por defecto desde 2026-12-15: la puerta de
+# publicación (WMAPE revenue <15% y ADR <25%) pasó el 2026-12-14 con rate_mix.csv
+# (ADR 17.27% / revenue 13.25%). `run_real` y `run_real --futuro` calculan RN, RR y
+# ADR sin flags. Apagados, la corrida solo calcula RN (segmento implícito ALL).
 segments:
   enabled: true           # habilita el forecast por segmento
   publish: true           # false = modo sombra (calcula y reporta, no publica)
@@ -29,7 +30,7 @@ segments:
   unknown_policy: others  # others | exclude (segmento fuera del catálogo)
   reconcile_clip: [0.5, 2.0]  # rango del factor multiplicativo de reconciliación
 revenue:
-  enabled: false          # habilita Room Revenue como segundo target
+  enabled: true          # habilita Room Revenue como segundo target
   candidates: []          # vacío = mismos candidatos que RN
 
 # Modelo de ADR y puerta de publicación (cambio model-adr-revenue).
@@ -38,7 +39,7 @@ revenue:
 # Sin override: la publicación es limpia. La fuente rate_mix.csv es obligatoria
 # para mantener estos resultados (5 de 6 propiedades usan series por tarifa).
 adr:
-  enabled: false          # habilita el modelo de ADR como target propio
+  enabled: true          # habilita el modelo de ADR como target propio
   publish: true           # poblar RR/ADR: la puerta pasa sin override
   publish_override: ""    # sin excepción vigente
   adr_wmape: 0.25         # WMAPE máximo de ADR en verificación
