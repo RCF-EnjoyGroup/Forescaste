@@ -106,9 +106,13 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         if k in (
             "season_conditional", "holiday_conditional", "max_history_days",
             "min_stays_per_bucket", "min_stays_per_holiday_bucket",
-            "season_min_lead", "n_bins", "bin_edges",
+            "season_min_lead", "n_bins", "bin_edges", "pace_adjustment",
         )
     }
+    if "pace_adjustment" in pickup_curve:
+        pace = dict(pickup_curve["pace_adjustment"] or {})
+        pace["enabled"] = bool(pace.get("enabled", False))
+        pickup_curve["pace_adjustment"] = pace
     if "season_conditional" in pickup_curve:
         pickup_curve["season_conditional"] = bool(pickup_curve["season_conditional"])
     if "holiday_conditional" in pickup_curve:

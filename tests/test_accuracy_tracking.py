@@ -317,3 +317,53 @@ def test_tracking_signal_ausente_sin_vintage():
         "room_nights": [30.0, 30.0, 30.0],
     })
     assert score_vintage(published, actuals, through=pd.Timestamp("2026-10-05")) is None
+
+
+# ------------------------------------------------ filas por segmento (bug ALL)
+
+
+def _con_segmentos(published: pd.DataFrame) -> pd.DataFrame:
+    """Dataset publicado real: fila ALL + filas por segmento que suman al
+    total, y un segmento único que duplica al total (caso CORIN)."""
+    total = published.assign(market_segment="ALL")
+    trans = published.assign(
+        market_segment="Transient",
+        final_forecast_rn=published["final_forecast_rn"] * 0.7,
+    )
+    grupo = published.assign(
+        market_segment="Group",
+        final_forecast_rn=published["final_forecast_rn"] * 0.3,
+    )
+    return pd.concat([total, trans, grupo, total], ignore_index=True)
+
+
+def test_score_vintage_ignora_filas_de_segmento():
+    published = _published(n_future=30)
+    actuals = _actuals(pd.Timestamp("2026-10-20"))
+    base = score_vintage(published, actuals, through=pd.Timestamp("2026-10-20"))
+    seg = score_vintage(
+        _con_segmentos(published), actuals, through=pd.Timestamp("2026-10-20")
+    )
+    assert seg["n_obs"] == base["n_obs"] == 14, "1 fila por propiedad x estancia"
+    assert seg["global"]["wmape"] == pytest.approx(base["global"]["wmape"])
+    assert seg["global"]["bias"] == pytest.approx(base["global"]["bias"])
+
+
+def test_vintage_detail_una_fila_por_estancia():
+    from src.monitoring.accuracy_tracking import vintage_detail
+
+    published = _published(n_future=30)
+    actuals = _actuals(pd.Timestamp("2026-10-20"))
+    det = vintage_detail(
+        _con_segmentos(published), actuals, through=pd.Timestamp("2026-10-20")
+    )
+    assert len(det) == 14
+    assert not det.duplicated(["property", "stay_date"]).any()
+
+
+def test_forecast_revision_ignora_filas_de_segmento():
+    published = _published(n_future=30)
+    rev = forecast_revision(_con_segmentos(published), published)
+    assert rev is not None
+    assert rev["delta"] == pytest.approx(0.0), "mismo total: sin revisión"
+    assert rev["delta_pct"] == pytest.approx(0.0)

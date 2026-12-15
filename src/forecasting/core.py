@@ -322,9 +322,76 @@ class FittedCandidate:
     grid: pd.DatetimeIndex | None = None
     vals: np.ndarray | None = None
     holiday_calendar: Any = None  # features.holidays.HolidayCalendar (ML)
+    # ajuste por ritmo de reservas (pace YoY) de la curva de pickup: factor
+    # sobre el pickup RESTANTE a leads >= pace_min_lead (1.0 = sin ajuste)
+    pace_factor: float = 1.0
+    pace_min_lead: int = 0
 
     def cold_start(self) -> bool:
         return self.artifact is None
+
+
+# --------------------------------------------------------------------------
+# ajuste por ritmo de reservas (pace YoY) de la curva de pickup
+# --------------------------------------------------------------------------
+
+PACE_DEFAULTS: dict[str, Any] = {
+    "enabled": False,
+    "min_lead": 30,        # el ajuste solo toca leads >= min_lead
+    "window": [30, 90],    # leads cuyo on-the-books define el ritmo
+    "weight": 0.5,         # shrink del ratio hacia 1.0
+    "clip": [0.75, 1.25],  # limites del factor aplicado
+    "min_otb_ly": 50.0,    # on-the-books minimo del año previo (RN) para medir
+}
+
+
+def pace_factor(
+    pick_p: pd.DataFrame,
+    prop: str,
+    c: pd.Timestamp,
+    params: dict | None = None,
+) -> tuple[float, dict]:
+    """Ritmo de reservas YoY al corte: on-the-books actual vs el del año previo.
+
+    Compara lo reservado AL CORTE para las estancias de la ventana de leads
+    ``window`` contra lo reservado a la MISMA anticipación (corte − 364 días,
+    mismo día de semana) para las estancias equivalentes del año previo.
+    Solo usa snapshots <= corte (sin lookahead). El ratio se encoge hacia
+    1.0 por ``weight`` y se acota a ``clip``. Sin evidencia suficiente
+    (on-the-books del año previo < ``min_otb_ly`` o sin estancias
+    comparables) devuelve 1.0.
+
+    Returns
+    -------
+    (factor, detalle) — el detalle documenta ratio, n de estancias y RN.
+    """
+    cfg = {**PACE_DEFAULTS, **(params or {})}
+    c = pd.Timestamp(c)
+    lo, hi = (int(x) for x in cfg["window"])
+    dates = pd.date_range(c + pd.Timedelta(days=lo), c + pd.Timedelta(days=hi), freq="D")
+    c_ly = c - pd.Timedelta(days=364)
+    now = _booked_requests(pick_p, [prop], dates, c).set_index("stay_date")[
+        "current_booked_rn"
+    ]
+    ly = _booked_requests(
+        pick_p, [prop], dates - pd.Timedelta(days=364), c_ly
+    ).set_index("stay_date")["current_booked_rn"]
+    ly.index = ly.index + pd.Timedelta(days=364)
+    both = pd.DataFrame({"now": now, "ly": ly}).dropna()
+    detail = {
+        "n_stays": int(len(both)),
+        "otb_now": float(both["now"].sum()) if len(both) else 0.0,
+        "otb_ly": float(both["ly"].sum()) if len(both) else 0.0,
+    }
+    if both.empty or detail["otb_ly"] < float(cfg["min_otb_ly"]):
+        detail.update(ratio=None, factor=1.0, reason="sin evidencia suficiente")
+        return 1.0, detail
+    ratio = detail["otb_now"] / detail["otb_ly"]
+    w = float(cfg["weight"])
+    lo_c, hi_c = (float(x) for x in cfg["clip"])
+    factor = float(np.clip(1.0 + w * (ratio - 1.0), lo_c, hi_c))
+    detail.update(ratio=float(ratio), factor=factor, reason="ok")
+    return factor, detail
 
 
 def _fit_pickup(
@@ -348,9 +415,15 @@ def _fit_pickup(
     )
     if curves.empty:
         return fitted
+    params = dict(curve_params or {})
+    pace_cfg = params.pop("pace_adjustment", None) or {}
     fitted.artifact = PickupCurveModel(
-        **(curve_params or {}), holiday_calendar=holiday_calendar
+        **params, holiday_calendar=holiday_calendar
     ).fit(curves)
+    if pace_cfg.get("enabled"):
+        factor, _ = pace_factor(pkf, prop, c, pace_cfg)
+        fitted.pace_factor = factor
+        fitted.pace_min_lead = int({**PACE_DEFAULTS, **pace_cfg}["min_lead"])
     return fitted
 
 
@@ -484,6 +557,17 @@ def predict_candidate(
             fc.loc[no_booked, "forecast_rn"] = (
                 fc.loc[no_booked, "forecast_rn"].fillna(fitted.level)
             )
+        if fitted.pace_factor != 1.0:
+            # pace YoY: escala solo el pickup RESTANTE (forecast − libros) a
+            # leads largos; los libros no se tocan y el cold start tampoco
+            leads = requests["lead_days"].to_numpy(dtype=float)
+            booked_arr = requests["current_booked_rn"].to_numpy(dtype=float)
+            fc_arr = fc["forecast_rn"].to_numpy(dtype=float)
+            mask = (leads >= fitted.pace_min_lead) & ~no_booked
+            fc_arr = np.where(
+                mask, booked_arr + (fc_arr - booked_arr) * fitted.pace_factor, fc_arr
+            )
+            fc["forecast_rn"] = fc_arr
         raw = pd.Series(
             np.maximum(fc["forecast_rn"].to_numpy(dtype=float), 0.0), index=dates
         )

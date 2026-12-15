@@ -71,6 +71,20 @@ pickup_curve:
   # A/B verificación (real-20261015-1202 vs 20261014-1520): banda 1-2 bias
   # +1.85% → −0.01%, WMAPE 3.1% → 1.8%; global 12.79% → 12.73%.
   bin_edges: [1, 3, 7, 14, 21, 30, 45, 60, 90]
+  # Ajuste por ritmo de reservas (pace YoY): la curva es ADITIVA (libros +
+  # pickup restante medio de 3 años) y no ve si este año se reserva más
+  # lento o más rápido. Con el knob, el pickup restante a leads >= min_lead
+  # se escala por el ratio on-the-books actual / on-the-books del año previo
+  # a la misma anticipación (ventana de leads `window`), encogido por
+  # `weight` y acotado por `clip`. Solo snapshots <= corte (sin lookahead).
+  # Default apagado hasta A/B (openspec 2026-12-15-pickup-pace-adjustment).
+  pace_adjustment:
+    enabled: false
+    min_lead: 30
+    window: [30, 90]
+    weight: 0.5
+    clip: [0.75, 1.25]
+    min_otb_ly: 50
 
 # Benchmark de selección (folds): ventanas del horizonte operativo completo.
 # Con spacing trimestral, n_folds=4 y fold_horizon_days=90 las 4 ventanas

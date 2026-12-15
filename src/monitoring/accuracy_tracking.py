@@ -33,6 +33,31 @@ DETAIL_COLUMNS = [
 ]
 
 
+def total_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Solo la fila TOTAL por (propiedad, fecha de estancia).
+
+    El dataset publicado trae la fila total (``market_segment == "ALL"``)
+    más una fila por segmento que suma a ese total. El tracking vintage y la
+    revisión entre corridas se miden contra el real TOTAL de la propiedad:
+    mezclar las filas de segmento infla el error (cada segmento contra el
+    total) y duplica el total de la revisión. Datasets sin columna de
+    segmento (corridas antiguas) pasan tal cual; en ambos casos se
+    deduplica por (propiedad, estancia).
+    """
+    if df is None or df.empty:
+        return df
+    out = df
+    if "market_segment" in out.columns:
+        seg = out["market_segment"].astype("string").str.upper()
+        is_total = seg.isna() | seg.isin(["ALL", "TOTAL"])
+        if is_total.any():
+            out = out.loc[is_total]
+    keys = [c for c in ("property", "stay_date") if c in out.columns]
+    if keys:
+        out = out.drop_duplicates(subset=keys, keep="first")
+    return out
+
+
 def _materialized(
     published: pd.DataFrame,
     actuals: pd.DataFrame,
@@ -56,6 +81,7 @@ def _materialized(
 
     work = published.copy()
     work["stay_date"] = parse_dates_flexible(work["stay_date"])
+    work = total_rows(work)
     work = work.loc[
         (work["stay_date"] <= pd.Timestamp(through)) & work["stay_date"].notna()
     ]
@@ -379,7 +405,7 @@ def forecast_revision(
             .sum()
         )
 
-    cur, prev = _keys(current), _keys(previous)
+    cur, prev = _keys(total_rows(current)), _keys(total_rows(previous))
     merged = cur.merge(prev, on=["property", "stay_date"], how="inner",
                       suffixes=("_cur", "_prev"))
     if merged.empty:
