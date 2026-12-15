@@ -185,8 +185,13 @@ def real_fold_metrics(
     horizon: int = FOLD_HORIZON, n_folds: int = 4,
     curve_params: dict | None = None,
     holiday_calendar=None,
+    models: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Métricas out-of-sample REALES de los 7 candidatos, por propiedad.
+
+    ``models`` restringe/extiende la lista de candidatos (default: los 7 de
+    RN). El benchmark de ADR la usa para evaluar solo ``adr.candidates``,
+    incluidos los candidatos exclusivos de ADR (``ADR_CANDIDATE_MODELS``).
 
     Cada fold entrena con la historia ≤ corte del fold y evalúa los
     ``horizon`` días siguientes contra reales, usando el MISMO pipeline
@@ -210,6 +215,7 @@ def real_fold_metrics(
     """
     props = sorted(dem["property"].dropna().unique())
     fold_cutoffs = fold_cutoffs_for(cutoff, n_folds)
+    model_list = list(models) if models else list(CANDIDATE_MODELS)
 
     rows: list[dict] = []
     errors: list[dict] = []
@@ -218,7 +224,7 @@ def real_fold_metrics(
         dates = pd.date_range(c + pd.Timedelta(days=1), periods=horizon, freq="D")
         per_prop: dict[str, dict[str, pd.Series]] = {}
         actual_by_prop: dict[str, pd.Series] = {}
-        viable_by_model: dict[str, set[str]] = {m: set() for m in CANDIDATE_MODELS}
+        viable_by_model: dict[str, set[str]] = {m: set() for m in model_list}
         for p in props:
             dem_p = dem.loc[dem["property"] == p]
             pick_p = pick.loc[pick["property"] == p]
@@ -236,7 +242,7 @@ def real_fold_metrics(
             if len(train_obs) < ML_MIN_TRAIN_OBS or actual_win.empty:
                 continue
             preds: dict[str, pd.Series] = {}
-            for model in CANDIDATE_MODELS:
+            for model in model_list:
                 fitted = fit_candidate(
                     model, dem_p, pick_p, c, horizon, curve_params, holiday_calendar
                 )
@@ -263,7 +269,7 @@ def real_fold_metrics(
             common = idx if common is None else common.intersection(idx)
         evaluated = sorted(per_prop)
 
-        for model in CANDIDATE_MODELS:
+        for model in model_list:
             for p in evaluated:
                 act = actual_by_prop[p].to_numpy()
                 pred = per_prop[p][model].reindex(actual_by_prop[p].index).to_numpy()
@@ -619,6 +625,7 @@ def main(argv: list[str] | None = None) -> int:
             adr_folds, _, adr_preds = real_fold_metrics(
                 dem_rev, pick, cutoff, horizon=fold_horizon, n_folds=n_folds,
                 curve_params=curve_params, holiday_calendar=holiday_cal,
+                models=list((cfg.adr or {}).get("candidates") or []) or None,
             )
             print(f"      {len(adr_folds)} evaluaciones de ADR")
     eval_frame: pd.DataFrame | None = None

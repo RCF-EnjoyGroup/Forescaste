@@ -46,9 +46,13 @@ adr:
   revenue_wmape: 0.20     # WMAPE máximo de revenue en verificación (15% → 20% el
                           # 2026-12-15: real-20261215-1220 dio 16.7%, ADR 17.9%)
   min_obs: 30             # observaciones mínimas por propiedad para la puerta
-  # el ADR es una serie de PRECIO: no usar pickup (libros están en RN, no en
-  # moneda) ni ML con esa señal; solo modelos de serie temporal
-  candidates: [seasonal_naive, ets, sarimax]
+  # Candidatos de ADR (spec adr-modeling: calendario + pickup). Desde el
+  # 2026-12-15 se suman adr_ly_trend (año previo alineado por feriado ×
+  # tendencia) y adr_gbm (GBM con calendario, año previo y RN en libros como
+  # feature, sin mezclar escalas en el target). A/B pre-registrado
+  # (scripts/ab_adr_calendar.py): WMAPE ADR en feriados 31.8% -> 23.3%
+  # (fin de año 37.4% -> 25.6%), control 17.9% -> 14.4%; C1-C4 cumplidos.
+  candidates: [seasonal_naive, ets, sarimax, adr_ly_trend, adr_gbm]
   # corrección de nivel del ADR: DESACTIVADA tras A/B 2026-12-14
   # (por propiedad empeoró ADR 19.65%→21.85% y RR 17.11%→17.42%; el sesgo
   # cambia de signo entre ventanas, así que no es estable)

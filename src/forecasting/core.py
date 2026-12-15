@@ -34,6 +34,9 @@ CANDIDATE_MODELS = [
     "seasonal_naive", "pickup_curve", "ets", "sarimax",
     "lightgbm", "xgboost", "catboost",
 ]
+# candidatos exclusivos del ADR (src/forecasting/adr_candidates.py): NO
+# forman parte del benchmark de RN (CANDIDATE_MODELS)
+ADR_CANDIDATE_MODELS = ["adr_ly_trend", "adr_gbm"]
 ML_FACTORIES = {
     "lightgbm": LightGBMModel,
     "xgboost": XGBoostModel,
@@ -352,7 +355,7 @@ class FittedCandidate:
     property: str
     fit_cutoff: pd.Timestamp
     horizon: int
-    kind: str  # pickup | seasonal_naive | stats | ml
+    kind: str  # pickup | seasonal_naive | stats | ml | adr
     artifact: Any = None
     level: float = 0.0  # cold start: nivel medio histórico
     grid: pd.DatetimeIndex | None = None
@@ -559,6 +562,20 @@ def fit_candidate(
             ML_FACTORIES[model_name], dem_p, pick_p, c, horizon, prop, model_name,
             holiday_calendar,
         )
+    if model_name in ADR_CANDIDATE_MODELS:
+        # candidatos SOLO de ADR (calendario + año previo; adr_gbm con pickup)
+        from src.forecasting import adr_candidates as _adr
+
+        if model_name == "adr_ly_trend":
+            art, level = _adr.fit_ly_trend(dem_p, c, holiday_calendar)
+        else:
+            art, level = _adr.fit_gbm(dem_p, pick_p, c, holiday_calendar)
+        return FittedCandidate(
+            model_name=model_name, property=prop, fit_cutoff=c,
+            horizon=horizon, kind="adr", artifact=art,
+            level=float(level) if np.isfinite(level) else 0.0,
+            holiday_calendar=holiday_calendar,
+        )
     raise ValueError(f"candidato desconocido: '{model_name}'")
 
 
@@ -642,6 +659,8 @@ def predict_candidate(
             preds.append(yhat)
             ext_vals[t] = yhat
         raw = pd.Series(preds, index=dates)
+    elif fitted.kind == "adr":
+        raw = pd.Series(fitted.artifact.predict(dates, booked), index=dates)
     else:  # pragma: no cover - contrato interno
         raise ValueError(f"kind desconocido: {fitted.kind}")
 

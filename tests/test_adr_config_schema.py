@@ -24,7 +24,9 @@ def test_config_adr_defaults():
     assert cfg.adr["adr_wmape"] == 0.25
     assert cfg.adr["revenue_wmape"] == 0.20
     assert cfg.adr["min_obs"] == 30
-    assert cfg.adr["candidates"] == ["seasonal_naive", "ets", "sarimax"]
+    assert cfg.adr["candidates"] == [
+        "seasonal_naive", "ets", "sarimax", "adr_ly_trend", "adr_gbm",
+    ]
     assert "ratecode" in cfg.column_hints["rate"]
 
 

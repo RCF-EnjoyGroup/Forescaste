@@ -37,6 +37,13 @@ El sistema SHALL evaluar candidatos propios de ADR con features de mix de segmen
 - **WHEN** un segmento no alcanza el mínimo de observaciones de ADR
 - **THEN** opera el campeón de la propiedad con fallback de mix y el fallback queda registrado
 
+#### Scenario: Temporada alta y feriados movibles
+- **WHEN** el horizonte de ADR incluye ventanas de feriado (fin de año, Semana Santa) del calendario compartido de la corrida
+- **THEN** la bolsa de candidatos de ADR incluye al menos un modelo que usa el calendario: `adr_ly_trend` (ADR del año previo alineado a la misma posición dentro de la ventana del mismo feriado, × tendencia reciente as-of) y `adr_gbm` (GBM directo con calendario, ADR del año previo y RN en libros como feature)
+- **THEN** los candidatos exclusivos de ADR no entran al benchmark de Room Nights
+- **THEN** ninguna feature usa ADR posterior al corte; sin año previo el candidato cae al nivel reciente con perfil de día de semana
+- **THEN** la bolsa por defecto queda fijada por el A/B del 2026-12-15 (`scripts/ab_adr_calendar.py`): WMAPE de ADR en feriados 31.8% → 23.3%, control 17.9% → 14.4%
+
 ### Requirement: Banda de ADR y consistencia
 El sistema SHALL generar P10/P50/P90 de ADR anclados al punto publicado y SHALL derivar la banda de revenue compuesta con la banda de RN, verificando monotonía y consistencia antes de escribir entregables.
 
