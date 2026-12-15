@@ -34,7 +34,7 @@ La banda de revenue es el producto de los percentiles de RN y ADR del mismo orde
 - *Alternativa descartada*: bandas independientes de revenue — rompería la consistencia con el punto publicado.
 
 ### 3. Puerta de publicación con defaults conservadores
-WMAPE ADR < 25% y revenue < 15% en ventana de verificación, con n mínimo por propiedad; mientras no se cumpla, los campos son `null` y el manifiesto declara la métrica fallida.
+WMAPE ADR < 25% y revenue < 20% (15% hasta el 2026-12-15) en ventana de verificación, con n mínimo por propiedad; mientras no se cumpla, los campos son `null` y el manifiesto declara la métrica fallida.
 
 - *Por qué*: la decisión de 2026-12-09 fijó esos umbrales; publicar con 58% de error en ADR sería engañoso.
 - *Alternativa descartada*: publicar con advertencia — los consumidores de Power BI no distinguen un dato de baja calidad de uno bueno.

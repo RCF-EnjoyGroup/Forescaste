@@ -32,3 +32,6 @@
 - [x] 6.1 Ejecutar suite completa y gate de calidad con las fuentes reales; verificar 0 errores y 0 hallazgos de leakage.
 - [x] 6.2 Correr en sombra (`--revenue`, `adr.publish: false`) sobre la ventana de verificación y medir WMAPE de ADR/revenue, brecha de reconciliación y costo; verificar que la puerta decide con evidencia real.
 - [x] 6.3 Si la puerta no se supera, documentar la métrica fallida y repetir con la exportación de tarifa; si se supera, documentar la decisión, activar publicación y actualizar `README_SISTEMAS.md`.
+
+- [x] 6.4 (2026-12-15) Encender RR/ADR por defecto en `config.yaml` y corregir la puerta en `--futuro`: el backtest inyectado no trae revenue y `compute_metrics` abortaba la corrida («sin observaciones válidas»). La puerta hereda la última verificación `real` del registro (`_inherited_revenue_gate`) y las métricas de revenue usan `_safe_revenue_metrics`; `tests/test_futuro_revenue_gate.py` (6 casos) y `test_config_adr_defaults` actualizado a `enabled: true`.
+- [x] 6.5 (2026-12-15) Umbral de la puerta de revenue de 15% a 20% (`adr.revenue_wmape: 0.20`), decisión de Rigoberto: la verificación real-20261215-1220 (corte 2026-09-15) dio WMAPE revenue 16.7% y ADR 17.9%, con lo que RR/ADR quedaban en `null`. ADR mantiene 25%.

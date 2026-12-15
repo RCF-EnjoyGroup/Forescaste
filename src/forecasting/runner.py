@@ -843,6 +843,88 @@ def _dm_horizon_from_panel(error_panel: pd.DataFrame | None) -> int:
     return int(max(1, round(float(per_fold.median()))))
 
 
+def _safe_revenue_metrics(actual, forecast) -> dict:
+    """Métricas de revenue/ADR que nunca rompen la corrida: sin pares válidos
+    (p. ej. una propiedad sin revenue real en la ventana) devuelve una nota."""
+    try:
+        return compute_metrics(actual, forecast).to_dict()
+    except ValueError:
+        return {"note": "sin observaciones válidas de revenue", "n_obs": 0}
+
+
+def _inherited_revenue_gate(
+    registry: dict[str, Any] | None, adr_cfg: dict, metrics_source: str
+) -> tuple[dict, dict]:
+    """Puerta de RR/ADR cuando la ventana evaluada no trae forecast de revenue.
+
+    En ``--futuro`` la evaluación inyectada (backtest T-h) solo pronostica RN,
+    así que no hay pares revenue real vs forecast. La puerta hereda las
+    métricas de la última corrida de VERIFICACIÓN (``real``) del registro y
+    las compara con los umbrales vigentes. Sin corrida de verificación con
+    revenue, la puerta falla con motivo explícito (nunca se publica a ciegas).
+    """
+    thr_adr = float(adr_cfg.get("adr_wmape", 0.25))
+    thr_rev = float(adr_cfg.get("revenue_wmape", 0.15))
+    min_obs = int(adr_cfg.get("min_obs", 30))
+    rec = latest_record(registry, mode="real") if registry else None
+    src = None
+    if rec:
+        src = rec.get("adr_metrics") or rec.get("revenue_metrics") or None
+        if not (src and (src.get("global") or {}).get("wmape") is not None):
+            src = None
+    reasons: list[str] = []
+    adr_w = rev_w = float("nan")
+    n = 0
+    if src is None:
+        reasons.append(
+            "sin revenue evaluable: la ventana evaluada no trae forecast de "
+            "revenue y no hay corrida de verificación (real) con RR/ADR en el registro"
+        )
+        source = f"{metrics_source} (sin revenue)"
+        metrics_out: dict = {"note": reasons[0]}
+    else:
+        adr_w = float((src.get("adr") or {}).get("wmape", float("nan")))
+        rev_w = float((src.get("global") or {}).get("wmape", float("nan")))
+        n = int((src.get("global") or {}).get("n_obs", 0))
+        source = f"verification_run:{rec.get('run_id')} (corte {rec.get('cutoff')})"
+        metrics_out = {
+            "global": src.get("global"),
+            "adr": src.get("adr"),
+            "by_property": src.get("by_property") or [],
+            "by_segment": src.get("by_segment") or [],
+            "inherited_from": rec.get("run_id"),
+        }
+        if not np.isfinite(adr_w) or adr_w >= thr_adr:
+            reasons.append(
+                f"WMAPE ADR {adr_w:.3f} >= {thr_adr:.3f}"
+                if np.isfinite(adr_w) else "sin ADR evaluable"
+            )
+        if not np.isfinite(rev_w) or rev_w >= thr_rev:
+            reasons.append(
+                f"WMAPE revenue {rev_w:.3f} >= {thr_rev:.3f}"
+                if np.isfinite(rev_w) else "sin revenue evaluable"
+            )
+        if n < min_obs:
+            reasons.append(f"n_obs {n} < {min_obs}")
+    gate = {
+        "enabled": bool(adr_cfg.get("enabled")),
+        "publish_configured": bool(adr_cfg.get("publish", False)),
+        "passed": not reasons,
+        "adr_wmape": adr_w if np.isfinite(adr_w) else None,
+        "revenue_wmape": rev_w if np.isfinite(rev_w) else None,
+        "thresholds": {"adr_wmape": thr_adr, "revenue_wmape": thr_rev},
+        "n_obs": n,
+        "min_obs": min_obs,
+        "reasons": reasons,
+        "metrics_source": source,
+    }
+    override = str(adr_cfg.get("publish_override") or "")
+    gate["override_applied"] = bool(override) and not gate["passed"]
+    gate["override_reason"] = override or None
+    metrics_out["gate"] = gate
+    return metrics_out, gate
+
+
 def run_end_to_end(
     *,
     demand: pd.DataFrame,
@@ -1707,7 +1789,21 @@ def run_end_to_end(
                     on=["property", "stay_date"],
                     how="left",
                 )
-            if not ev.empty:
+            # sin pares revenue real vs forecast (p. ej. --futuro: el backtest
+            # inyectado solo pronostica RN) la puerta hereda la verificación
+            _rev_ok = (
+                not ev.empty
+                and "final_forecast_revenue" in ev.columns
+                and bool(
+                    (
+                        pd.to_numeric(ev["room_revenue"], errors="coerce").notna()
+                        & pd.to_numeric(
+                            ev["final_forecast_revenue"], errors="coerce"
+                        ).notna()
+                    ).any()
+                )
+            )
+            if _rev_ok:
                 def _adr_metrics(frame: pd.DataFrame) -> dict:
                     mask = (
                         (pd.to_numeric(frame["actual"], errors="coerce") > 0)
@@ -1719,14 +1815,14 @@ def run_end_to_end(
                         pd.to_numeric(frame.loc[mask, "room_revenue"], errors="coerce")
                         / pd.to_numeric(frame.loc[mask, "actual"], errors="coerce")
                     )
-                    return compute_metrics(
+                    return _safe_revenue_metrics(
                         act_adr, frame.loc[mask, "adr_forecast"]
-                    ).to_dict()
+                    )
 
                 revenue_metrics = {
-                    "global": compute_metrics(
+                    "global": _safe_revenue_metrics(
                         ev["room_revenue"], ev["final_forecast_revenue"]
-                    ).to_dict(),
+                    ),
                     "adr": _adr_metrics(ev),
                     "by_property": [],
                     "by_segment": [],
@@ -1734,9 +1830,9 @@ def run_end_to_end(
                 for prop, g in ev.groupby("property"):
                     row = {
                         "property": str(prop),
-                        **compute_metrics(
+                        **_safe_revenue_metrics(
                             g["room_revenue"], g["final_forecast_revenue"]
-                        ).to_dict(),
+                        ),
                     }
                     row["adr"] = _adr_metrics(g)
                     revenue_metrics["by_property"].append(row)
@@ -1759,9 +1855,9 @@ def run_end_to_end(
                     for seg, g in seg_ev.groupby("market_segment"):
                         row = {
                             "market_segment": str(seg),
-                            **compute_metrics(
+                            **_safe_revenue_metrics(
                                 g["room_revenue"], g["final_forecast_revenue"]
-                            ).to_dict(),
+                            ),
                         }
                         row["adr"] = _adr_metrics(g)
                         revenue_metrics["by_segment"].append(row)
@@ -1815,6 +1911,14 @@ def run_end_to_end(
                 revenue_metrics["gate"] = adr_gate
                 publish_revenue = bool(adr_cfg.get("publish")) and (
                     bool(adr_gate.get("passed")) or bool(_override)
+                )
+            else:
+                revenue_metrics, adr_gate = _inherited_revenue_gate(
+                    registry, adr_cfg, metrics_source
+                )
+                publish_revenue = bool(adr_cfg.get("publish")) and (
+                    bool(adr_gate.get("passed"))
+                    or bool(adr_gate.get("override_reason"))
                 )
         if not segment_table.empty and "market_segment" in dem_segment_source.columns:
             # los reales por segmento viven en la fuente DESAGREGADA: dem ya

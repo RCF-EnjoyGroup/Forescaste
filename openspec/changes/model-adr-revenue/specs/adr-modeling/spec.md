@@ -50,7 +50,7 @@ El sistema SHALL generar P10/P50/P90 de ADR anclados al punto publicado y SHALL 
 - **THEN** `RN × ADR = revenue` se verifica en el punto publicado y la diferencia se reporta
 
 ### Requirement: Puerta de publicación de ADR
-El sistema SHALL mantener los campos de revenue y ADR como `null` en los entregables hasta que la ventana de verificación cumpla WMAPE de ADR < 25% y WMAPE de revenue < 15% con volumen mínimo; el incumplimiento SHALL declararse como motivo, nunca como un campo poblado engañoso.
+El sistema SHALL mantener los campos de revenue y ADR como `null` en los entregables hasta que la ventana de verificación cumpla WMAPE de ADR < 25% y WMAPE de revenue < 20% (umbral subido desde 15% el 2026-12-15) con volumen mínimo; el incumplimiento SHALL declararse como motivo, nunca como un campo poblado engañoso.
 
 #### Scenario: Puerta no superada
 - **WHEN** el WMAPE de ADR o de revenue supera su umbral en la ventana de verificación

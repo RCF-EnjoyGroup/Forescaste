@@ -16,3 +16,10 @@ El sistema SHALL medir en cada corrida de verificación el WMAPE de ADR y de Roo
 #### Scenario: Guarda de volumen
 - **WHEN** una propiedad no alcanza el mínimo de observaciones de ADR
 - **THEN** su puerta individual se declara no evaluable y no bloquea por sí sola al portafolio
+
+#### Scenario: Puerta en modo futuro (sin revenue en la ventana evaluada)
+- **WHEN** la corrida es `--futuro` y la evaluación inyectada (backtest T-h) solo pronostica RN, sin pares revenue real vs forecast
+- **THEN** la puerta hereda WMAPE de ADR, WMAPE de revenue y n_obs de la última corrida de verificación (`real`) del registro y los compara con los umbrales vigentes
+- **THEN** `metrics_source` de la puerta declara `verification_run:<run_id> (corte <fecha>)`
+- **THEN** sin corrida de verificación con RR/ADR en el registro la puerta falla con motivo «sin revenue evaluable» y los campos de revenue/ADR quedan `null`
+- **THEN** una propiedad o segmento sin pares válidos de revenue se declara con nota y `n_obs = 0`; la corrida nunca se interrumpe por métricas de revenue

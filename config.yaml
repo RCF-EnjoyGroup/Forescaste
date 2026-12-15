@@ -18,7 +18,7 @@ forecast:
 # Decisión 2026-12-09 (corrida en sombra real-20261209-1130/1201, KB Hermes):
 # segmentos ENCENDIDOS con publicación (umbrales confirmados por la evidencia);
 # Room Revenue y ADR ENCENDIDOS por defecto desde 2026-12-15: la puerta de
-# publicación (WMAPE revenue <15% y ADR <25%) pasó el 2026-12-14 con rate_mix.csv
+# publicación (WMAPE revenue <20% y ADR <25%) pasó el 2026-12-14 con rate_mix.csv
 # (ADR 17.27% / revenue 13.25%). `run_real` y `run_real --futuro` calculan RN, RR y
 # ADR sin flags. Apagados, la corrida solo calcula RN (segmento implícito ALL).
 segments:
@@ -43,7 +43,8 @@ adr:
   publish: true           # poblar RR/ADR: la puerta pasa sin override
   publish_override: ""    # sin excepción vigente
   adr_wmape: 0.25         # WMAPE máximo de ADR en verificación
-  revenue_wmape: 0.15     # WMAPE máximo de revenue en verificación
+  revenue_wmape: 0.20     # WMAPE máximo de revenue en verificación (15% → 20% el
+                          # 2026-12-15: real-20261215-1220 dio 16.7%, ADR 17.9%)
   min_obs: 30             # observaciones mínimas por propiedad para la puerta
   # el ADR es una serie de PRECIO: no usar pickup (libros están en RN, no en
   # moneda) ni ML con esa señal; solo modelos de serie temporal

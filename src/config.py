@@ -172,7 +172,7 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         "publish": bool(adr_raw.get("publish", False)),
         "publish_override": str(adr_raw.get("publish_override") or ""),
         "adr_wmape": float(adr_raw.get("adr_wmape", 0.25)),
-        "revenue_wmape": float(adr_raw.get("revenue_wmape", 0.15)),
+        "revenue_wmape": float(adr_raw.get("revenue_wmape", 0.20)),
         "min_obs": int(adr_raw.get("min_obs", 30)),
         "candidates": [str(c) for c in (
             adr_raw.get("candidates") or ["seasonal_naive", "ets", "sarimax"]

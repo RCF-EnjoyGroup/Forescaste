@@ -17,11 +17,12 @@ HINTS = {
 
 def test_config_adr_defaults():
     cfg = load_config(env={})
-    assert cfg.adr["enabled"] is False
+    # encendido por defecto desde 2026-12-15 (run_real calcula RN, RR y ADR)
+    assert cfg.adr["enabled"] is True
     assert cfg.adr["publish"] is True
     assert cfg.adr["publish_override"] == ""
     assert cfg.adr["adr_wmape"] == 0.25
-    assert cfg.adr["revenue_wmape"] == 0.15
+    assert cfg.adr["revenue_wmape"] == 0.20
     assert cfg.adr["min_obs"] == 30
     assert cfg.adr["candidates"] == ["seasonal_naive", "ets", "sarimax"]
     assert "ratecode" in cfg.column_hints["rate"]
