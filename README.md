@@ -121,6 +121,37 @@ outputs/runs/futuro-20261009-2027/
 └── report.html                      # ← vista de revisión auto-explicada con gráficos
 ```
 
+### `outputs/powerbi/` — almacén consolidado para Power BI
+
+Carpeta fija que **cada corrida actualiza** (no cambia de ruta): conecta
+Power BI una sola vez a esta carpeta. Modelo estrella en CSV
+(`monitoring.powerbi_store_path`; vacío = apagado):
+
+| Archivo | Grano | Contenido |
+|---|---|---|
+| `fact_forecast.csv` | corrida × propiedad × fecha × segmento | `otb_rn`, `fc_rn`, `p10_rn`, `p90_rn`, `pickup_esperado_rn`, `fc_revenue`, `fc_adr`, `lead_days`, modelos, `revenue_publicado`, `run_id`, `modo`, `cutoff`, `ultima_corrida` |
+| `fact_real.csv` | propiedad × fecha × segmento | `real_rn`, `real_revenue`, `segmento_modelado` |
+| `fact_capacidad.csv` | propiedad × fecha | `capacidad` |
+| `fact_precision.csv` | corrida × nivel | WMAPE, MAPE, sesgo, MAE y n_obs de RN (global, propiedad, banda de lead), ADR, revenue y ADR de temporada alta |
+| `dim_fecha.csv` | fecha | año, mes, semana, día de semana, fin de semana, feriado, ventana de feriado |
+| `dim_propiedad.csv` | propiedad | modelo de RN y de ADR de la última corrida, capacidad actual |
+| `dim_segmento.csv` | segmento | catálogo |
+
+Relaciones: `fact_*[property]` → `dim_propiedad`, `fact_*[stay_date]` →
+`dim_fecha[fecha]`, `fact_forecast/fact_real[market_segment]` → `dim_segmento`.
+
+- El forecast **acumula** corridas: filtra `ultima_corrida = TRUE` (y `modo`)
+  para la vista del día, o compara cortes entre sí y contra el real.
+- No hay fila ALL: el total por propiedad lo suma Power BI, sin doble conteo.
+  La capacidad vive en `fact_capacidad` porque no es sumable por segmento.
+- El real se reescribe en cada corrida (2 años antes del primer corte en
+  adelante), así que se completa solo a medida que pasan las fechas.
+- `segmento_modelado = FALSE`: segmentos chicos sin pronóstico propio; su
+  volumen lo absorben los segmentos modelados de la propiedad. El total por
+  propiedad es exacto.
+- On the books existe solo en RN (las fuentes no traen revenue en libros).
+  Revenue y ADR quedan vacíos cuando la puerta de publicación no pasó.
+
 ### `report.html` — vista de revisión auto-explicada
 
 Además de los 10 entregables, cada corrida genera un **reporte HTML

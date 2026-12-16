@@ -165,6 +165,9 @@ benchmark:
 # motor queda idéntico (el registro jamás rompe la corrida).
 monitoring:
   registry_path: outputs/monitoring/run_registry.json
+  # Almacén consolidado para Power BI (modelo estrella en CSV que cada
+  # corrida de run_real actualiza). Vacío = apagado.
+  powerbi_store_path: outputs/powerbi
   # Drift de demanda POR PROPIEDAD contra la misma ventana calendario un
   # año atrás (YoY). La referencia "primera mitad del histórico" disparaba
   # SIEMPRE: el portafolio creció de 1-2 hoteles a 6 (medias 51 → 560 RN).

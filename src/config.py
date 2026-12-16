@@ -201,6 +201,10 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
     }
     monitoring_cfg = {
         "registry_path": str(mon_cfg_raw.get("registry_path") or ""),
+        # almacén consolidado para Power BI (openspec powerbi-consolidated-store)
+        "powerbi_store_path": str(
+            mon_cfg_raw.get("powerbi_store_path", "outputs/powerbi") or ""
+        ),
         "drift_current_window_days": int(
             mon_cfg_raw.get("drift_current_window_days", 90)
         ),

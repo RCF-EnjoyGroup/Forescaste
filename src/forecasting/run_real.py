@@ -44,6 +44,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import argparse
+import json
 import sys
 import time
 from dataclasses import replace
@@ -732,6 +733,32 @@ def main(argv: list[str] | None = None) -> int:
         registry_path=registry_path,
         run_mode=run_kind,
     )
+
+    # almacén consolidado para Power BI (openspec powerbi-consolidated-store)
+    store_path = (cfg.monitoring or {}).get("powerbi_store_path") or ""
+    if store_path:
+        try:
+            from src.reporting.powerbi_store import update_powerbi_store
+
+            manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+            store_paths = update_powerbi_store(
+                store_path,
+                run_id=Path(result.manifest_path).parent.name,
+                run_mode=run_kind,
+                cutoff=cutoff,
+                forecast_table=result.forecast_table,
+                actual_demand=dem,
+                capacity=cap,
+                metrics=result.metrics,
+                breakdowns=result.breakdowns,
+                revenue_report=manifest.get("revenue") or {},
+                model_by_property=result.model_by_property,
+                holiday_calendar=holiday_cal,
+            )
+            print(f"Power BI:    almacén consolidado en {Path(store_path).resolve()} "
+                  f"({len(store_paths)} archivos)")
+        except Exception as exc:  # el almacén jamás rompe la corrida
+            print(f"[aviso] no se pudo actualizar el almacén de Power BI: {exc}")
 
     checks = result.checks
     print(f"\nEntregables: {result.deliverables}")
