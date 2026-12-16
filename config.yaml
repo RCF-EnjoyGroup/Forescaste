@@ -62,6 +62,18 @@ adr:
     shrinkage: 20
     max_rel: 0.15
   rate_mix_path: data/rate_mix.csv  # fuente OPCIONAL de ratecode/tipo de habitación
+  # Ventana de temporada alta de la puerta (openspec adr-gate-high-season).
+  # El WMAPE global esconde el pico: A/B 2026-12-15 dio control 14.4% pero
+  # fin de año 25.6% (sesgo -23%). Se mide el ADR del modelo operativo en los
+  # folds de ADR (año previo al corte) dentro de las ventanas de feriado con
+  # estas claves; bloquea RR/ADR solo si el horizonte incluye temporada alta.
+  # 30%: bloquea volver al nivel previo (37.4%) sin bloquear el actual.
+  high_season:
+    enabled: true
+    keys: [fin_de_ano, semana_santa]
+    adr_wmape: 0.30
+    min_obs: 30
+    only_when_in_horizon: true
 
 # Política de re-entrenamiento (ver spec monitoring)
 retraining:

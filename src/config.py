@@ -167,6 +167,7 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         "candidates": [str(c) for c in (rev_raw.get("candidates") or [])],
     }
     adr_raw = dict(data.get("adr") or {})
+    _hs_raw = dict(adr_raw.get("high_season") or {})
     adr_cfg = {
         "enabled": bool(adr_raw.get("enabled", False)),
         "publish": bool(adr_raw.get("publish", False)),
@@ -179,6 +180,16 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         )],
         "bias_correction": dict(adr_raw.get("bias_correction") or {}),
         "rate_mix_path": str(adr_raw.get("rate_mix_path") or ""),
+        # ventana de temporada alta de la puerta (openspec adr-gate-high-season)
+        "high_season": {
+            "enabled": bool(_hs_raw.get("enabled", True)),
+            "keys": [str(k) for k in (
+                _hs_raw.get("keys") or ["fin_de_ano", "semana_santa"]
+            )],
+            "adr_wmape": float(_hs_raw.get("adr_wmape", 0.30)),
+            "min_obs": int(_hs_raw.get("min_obs", 30)),
+            "only_when_in_horizon": bool(_hs_raw.get("only_when_in_horizon", True)),
+        },
     }
 
     mon_cfg_raw = dict(data.get("monitoring") or {})

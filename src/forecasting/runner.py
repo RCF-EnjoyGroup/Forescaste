@@ -852,6 +852,135 @@ def _safe_revenue_metrics(actual, forecast) -> dict:
         return {"note": "sin observaciones válidas de revenue", "n_obs": 0}
 
 
+HIGH_SEASON_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "keys": ["fin_de_ano", "semana_santa"],
+    "adr_wmape": 0.30,
+    "min_obs": 30,
+    "only_when_in_horizon": True,
+}
+
+
+def _high_season_adr_check(
+    adr_fold_predictions: pd.DataFrame | None,
+    adr_model_by_property: dict[str, str] | None,
+    holiday_calendar: Any,
+    horizon_dates: pd.Series | pd.DatetimeIndex | list | None,
+    hs_cfg: dict | None,
+) -> dict:
+    """Condición de temporada alta de la puerta de RR/ADR.
+
+    Mide WMAPE y sesgo de ADR del modelo OPERATIVO de cada propiedad sobre
+    las predicciones de los folds de ADR (4 × 90 d previos al corte) en las
+    fechas cuya ventana de feriado tiene clave en ``keys``. Los folds tesian
+    el año previo al corte, así que la medición es la misma en ``real`` y en
+    ``--futuro``. Solo bloquea si el horizonte publicado contiene temporada
+    alta (openspec adr-gate-high-season).
+    """
+    cfg = {**HIGH_SEASON_DEFAULTS, **dict(hs_cfg or {})}
+    keys = [str(k) for k in (cfg.get("keys") or [])]
+    thr = float(cfg.get("adr_wmape", 0.30))
+    min_obs = int(cfg.get("min_obs", 30))
+    out: dict[str, Any] = {
+        "enabled": bool(cfg.get("enabled")),
+        "keys": keys,
+        "threshold": thr,
+        "min_obs": min_obs,
+        "applies": False,
+        "horizon_days_in_season": 0,
+        "wmape": None,
+        "bias": None,
+        "n_obs": 0,
+        "by_property": [],
+        "by_key": [],
+        "reasons": [],
+        "source": "adr_fold_predictions:operative_model",
+    }
+    if not out["enabled"]:
+        out["note"] = "condición de temporada alta deshabilitada"
+        return out
+
+    def _key_of(d) -> str | None:
+        if holiday_calendar is None:
+            return None
+        k = holiday_calendar.window_key(d)
+        return k if k in keys else None
+
+    if horizon_dates is not None and len(horizon_dates):
+        hz = pd.to_datetime(pd.Series(list(horizon_dates))).dt.normalize().drop_duplicates()
+        out["horizon_days_in_season"] = int(hz.map(_key_of).notna().sum())
+    out["applies"] = (
+        out["horizon_days_in_season"] > 0
+        if bool(cfg.get("only_when_in_horizon", True))
+        else True
+    )
+
+    work = pd.DataFrame()
+    needed = {"property", "model", "stay_date", "forecast", "actual"}
+    if (
+        adr_fold_predictions is not None
+        and len(adr_fold_predictions)
+        and needed <= set(adr_fold_predictions.columns)
+        and adr_model_by_property
+    ):
+        work = adr_fold_predictions.copy()
+        work["stay_date"] = pd.to_datetime(work["stay_date"]).dt.normalize()
+        op = work["property"].astype(str).map(
+            {str(k): str(v) for k, v in adr_model_by_property.items()}
+        )
+        work = work.loc[work["model"].astype(str) == op].copy()
+        work["season_key"] = work["stay_date"].map(_key_of)
+        work = work.loc[work["season_key"].notna()]
+        work["actual"] = pd.to_numeric(work["actual"], errors="coerce")
+        work["forecast"] = pd.to_numeric(work["forecast"], errors="coerce")
+        work = work.loc[
+            work["actual"].notna() & work["forecast"].notna() & (work["actual"] > 0)
+        ]
+
+    def _wm(g: pd.DataFrame) -> dict:
+        denom = float(g["actual"].abs().sum())
+        if denom <= 0:
+            return {"wmape": None, "bias": None, "n_obs": int(len(g))}
+        return {
+            "wmape": float((g["forecast"] - g["actual"]).abs().sum() / denom),
+            "bias": float((g["forecast"] - g["actual"]).sum() / denom),
+            "n_obs": int(len(g)),
+        }
+
+    if not work.empty:
+        agg = _wm(work)
+        out.update(agg)
+        out["by_property"] = [
+            {"property": str(p), **_wm(g)} for p, g in work.groupby("property")
+        ]
+        out["by_key"] = [
+            {"key": str(k), **_wm(g)} for k, g in work.groupby("season_key")
+        ]
+
+    if out["applies"]:
+        if out["n_obs"] < min_obs or out["wmape"] is None:
+            out["reasons"].append(
+                f"temporada alta no evaluable: n_obs {out['n_obs']} < {min_obs}"
+            )
+        elif out["wmape"] >= thr:
+            out["reasons"].append(
+                f"WMAPE ADR temporada alta {out['wmape']:.3f} >= {thr:.3f}"
+            )
+    return out
+
+
+def _apply_high_season(gate: dict, high_season: dict) -> dict:
+    """Suma la condición de temporada alta a la puerta (in place)."""
+    gate["high_season"] = high_season
+    extra = list(high_season.get("reasons") or [])
+    if extra:
+        gate["reasons"] = list(gate.get("reasons") or []) + extra
+        gate["passed"] = False
+        if gate.get("override_reason"):
+            gate["override_applied"] = True
+    return gate
+
+
 def _inherited_revenue_gate(
     registry: dict[str, Any] | None, adr_cfg: dict, metrics_source: str
 ) -> tuple[dict, dict]:
@@ -1789,6 +1918,15 @@ def run_end_to_end(
                     on=["property", "stay_date"],
                     how="left",
                 )
+            # condición de temporada alta (openspec adr-gate-high-season):
+            # folds de ADR del modelo operativo en ventanas de feriado clave
+            _high_season = _high_season_adr_check(
+                adr_fold_predictions,
+                (revenue_report or {}).get("adr_model_by_property"),
+                holiday_cal,
+                fc_table["stay_date"] if "stay_date" in fc_table.columns else None,
+                adr_cfg.get("high_season"),
+            )
             # sin pares revenue real vs forecast (p. ej. --futuro: el backtest
             # inyectado solo pronostica RN) la puerta hereda la verificación
             _rev_ok = (
@@ -1908,6 +2046,7 @@ def run_end_to_end(
                 _override = str(adr_cfg.get("publish_override") or "")
                 adr_gate["override_applied"] = bool(_override) and not adr_gate["passed"]
                 adr_gate["override_reason"] = _override or None
+                _apply_high_season(adr_gate, _high_season)
                 revenue_metrics["gate"] = adr_gate
                 publish_revenue = bool(adr_cfg.get("publish")) and (
                     bool(adr_gate.get("passed")) or bool(_override)
@@ -1916,6 +2055,7 @@ def run_end_to_end(
                 revenue_metrics, adr_gate = _inherited_revenue_gate(
                     registry, adr_cfg, metrics_source
                 )
+                _apply_high_season(adr_gate, _high_season)
                 publish_revenue = bool(adr_cfg.get("publish")) and (
                     bool(adr_gate.get("passed"))
                     or bool(adr_gate.get("override_reason"))
