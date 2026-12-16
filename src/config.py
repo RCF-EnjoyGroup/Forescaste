@@ -180,6 +180,8 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         )],
         "bias_correction": dict(adr_raw.get("bias_correction") or {}),
         "rate_mix_path": str(adr_raw.get("rate_mix_path") or ""),
+        # mezcla de tarifas en temporada alta (openspec adr-high-season-mix)
+        "high_season_mix": str(adr_raw.get("high_season_mix", "property") or ""),
         # ventana de temporada alta de la puerta (openspec adr-gate-high-season)
         "high_season": {
             "enabled": bool(_hs_raw.get("enabled", True)),

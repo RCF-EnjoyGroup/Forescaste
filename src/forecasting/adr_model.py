@@ -44,17 +44,41 @@ def build_adr_forecast(
     model_by_property: dict[str, str] | str = "seasonal_naive",
     min_obs: int = 10,
     mix_window_days: int = 56,
+    high_season_keys: list[str] | None = None,
+    high_season_mode: str | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Devuelve (property/stay_date/adr_forecast/adr_model_name, reporte).
 
     ``rate_mix`` debe estar recortado a fechas ≤ cutoff. Si no trae datos
     suficientes para una propiedad, esa propiedad usa el ADR agregado.
+
+    Temporada alta (``high_season_keys`` + ``high_season_mode``): la mezcla
+    reciente (últimos ``mix_window_days``) es la de temporada baja y aplana el
+    pico. En las fechas cuya ventana de feriado tiene clave en
+    ``high_season_keys``:
+
+    - ``"property"``: se usa la serie de ADR de la propiedad (su año previo ya
+      trae la mezcla del pico) en lugar de la composición por tarifa;
+    - ``"ly_mix"``: los pesos de tarifa salen de las ventas del año previo en
+      las fechas análogas (``adr_candidates.ly_date``), no de la mezcla reciente.
+
+    Sin modo (default) el comportamiento es el anterior bit a bit.
     """
     dates = pd.date_range(
         pd.Timestamp(cutoff) + pd.Timedelta(days=1), periods=horizon, freq="D"
     )
     parts: list[pd.DataFrame] = []
     used: list[str] = []
+    hs_mode = str(high_season_mode or "").lower() or None
+    hs_keys = {str(k) for k in (high_season_keys or [])}
+    hs_mask = np.zeros(len(dates), dtype=bool)
+    if hs_mode and hs_keys and holiday_calendar is not None:
+        hs_mask = np.array(
+            [holiday_calendar.window_key(d) in hs_keys for d in dates], dtype=bool
+        )
+    if not hs_mask.any():
+        hs_mode = None
+    hs_report: dict = {"mode": hs_mode, "n_dates": int(hs_mask.sum()), "properties": {}}
     for prop, g in adr_property.groupby("property"):
         model_name = (
             str(model_by_property.get(str(prop), "seasonal_naive"))
@@ -110,6 +134,39 @@ def build_adr_forecast(
                         w = np.asarray(w_vals, dtype=float)
                         w = w / w.sum()
                         blended = sum(ww * s for ww, s in zip(w, rate_preds))
+                        if hs_mode == "property":
+                            fitted_p = fit_candidate(
+                                model_name, g, p, cutoff, horizon,
+                                curve_params, holiday_calendar,
+                            )
+                            prop_pred = np.maximum(
+                                predict_candidate(fitted_p, p, dates)[
+                                    "raw_forecast_rn"
+                                ].to_numpy(dtype=float),
+                                0.0,
+                            )
+                            blended = blended.where(~hs_mask, prop_pred)
+                            hs_report["properties"][str(prop)] = "property_series"
+                        elif hs_mode == "ly_mix":
+                            from src.forecasting.adr_candidates import ly_date
+
+                            ly_days = {
+                                ly_date(d, holiday_calendar) for d in dates[hs_mask]
+                            }
+                            ly_sold = (
+                                daily.loc[daily["stay_date"].isin(ly_days)]
+                                .groupby("ratecode")["rooms_sold"].sum()
+                            )
+                            w_ly = np.asarray(
+                                [float(ly_sold.get(r, 0.0)) for r in keep], dtype=float
+                            )
+                            if w_ly.sum() > 0:
+                                w_ly = w_ly / w_ly.sum()
+                                hs_blend = sum(ww * s for ww, s in zip(w_ly, rate_preds))
+                                blended = blended.where(~hs_mask, hs_blend)
+                                hs_report["properties"][str(prop)] = "ly_mix"
+                            else:
+                                hs_report["properties"][str(prop)] = "sin_mezcla_ly"
                         parts.append(
                             pd.DataFrame(
                                 {
@@ -141,4 +198,5 @@ def build_adr_forecast(
         "source": "rate_mix" if used else "property_adr_series",
         "properties_with_rate_mix": used,
         "n_rate_series": int(len(used)),
+        "high_season": hs_report,
     }

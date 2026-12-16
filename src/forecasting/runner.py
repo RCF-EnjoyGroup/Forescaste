@@ -1597,6 +1597,13 @@ def run_end_to_end(
             curve_params,
             holiday_cal,
             model_by_property=adr_model_by_property,
+            # temporada alta: serie de la propiedad en lugar de la mezcla
+            # reciente de tarifas (openspec adr-high-season-mix)
+            high_season_keys=list(
+                (adr_cfg.get("high_season") or {}).get("keys")
+                or ["fin_de_ano", "semana_santa"]
+            ),
+            high_season_mode=(adr_cfg.get("high_season_mix") or None),
         )
         revenue_report["adr_source"] = adr_report
         adr = adr_pred[["property", "stay_date", "adr_forecast", "adr_model_name"]].rename(
