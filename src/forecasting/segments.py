@@ -214,3 +214,66 @@ def reconcile_segments(
         "clip": [float(clip[0]), float(clip[1])],
     }
     return result, report
+
+# --------------------------------------------------------------------------
+# liberación de bloqueos por segmento (openspec segment-block-wash)
+# --------------------------------------------------------------------------
+
+WASH_BANDS = ((0, 14, "0-14"), (15, 30, "15-30"), (31, 60, "31-60"), (61, 10_000, "61+"))
+
+
+def wash_band(lead: int) -> str:
+    lead = int(lead)
+    for lo, hi, name in WASH_BANDS:
+        if lo <= lead <= hi:
+            return name
+    return WASH_BANDS[0][2]
+
+
+def block_wash_factors(
+    pickup: pd.DataFrame,
+    actual: pd.DataFrame,
+    cutoff: pd.Timestamp,
+    segments: list[str],
+    *,
+    window_days: int = 365,
+    shrinkage: float = 30.0,
+    clip: tuple[float, float] = (0.5, 1.0),
+    segment_col: str = "market_segment",
+) -> dict[tuple[str, str, str], float]:
+    """r = Σ real / Σ on the books por (propiedad, segmento, banda de lead).
+
+    As-of: solo snapshots ≤ corte de estancias ya ocurridas en los
+    ``window_days`` previos al corte. Encogido hacia 1.0 con
+    ``n/(n+shrinkage)`` (n = estancias distintas de la celda) y acotado.
+    """
+    c = pd.Timestamp(cutoff)
+    if pickup is None or pickup.empty or not segments:
+        return {}
+    p = pickup.loc[
+        pickup[segment_col].astype(str).isin([str(s) for s in segments])
+        & (pd.to_datetime(pickup["snapshot_date"]) <= c)
+        & (pd.to_datetime(pickup["stay_date"]) <= c)
+        & (pd.to_datetime(pickup["stay_date"]) > c - pd.Timedelta(days=int(window_days)))
+    ]
+    if p.empty:
+        return {}
+    act = actual.loc[pd.to_datetime(actual["stay_date"]) <= c]
+    act = act.groupby(["property", "stay_date", segment_col], as_index=False)["room_nights"].sum()
+    m = p.merge(act, on=["property", "stay_date", segment_col], how="left")
+    m["room_nights"] = m["room_nights"].fillna(0.0)
+    m = m.loc[m["pickup_rn"] > 0]
+    if m.empty:
+        return {}
+    m["band"] = m["lead_days"].map(wash_band)
+    out: dict[tuple[str, str, str], float] = {}
+    for (prop, seg, band), g in m.groupby(["property", segment_col, "band"]):
+        otb = float(g["pickup_rn"].sum())
+        if otb <= 0:
+            continue
+        r = float(g["room_nights"].sum()) / otb
+        n = float(g["stay_date"].nunique())
+        w = n / (n + float(shrinkage))
+        r = 1.0 + w * (r - 1.0)
+        out[(str(prop), str(seg), str(band))] = float(np.clip(r, clip[0], clip[1]))
+    return out
