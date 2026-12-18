@@ -500,15 +500,24 @@ def _fit_ml(
     panel = _booked_training_panel(pick_p, dem_p, c, horizon)
     pos = {d: i for i, d in enumerate(grid)}
     train_rows: list[dict[str, float]] = []
+    # las features de serie y calendario dependen solo de la estancia (t), no
+    # del lead: el panel trae ~90 leads por estancia, así que se calculan una
+    # vez por t y cada fila solo agrega su booked y su lead (resultado
+    # idéntico; openspec speed-up-feature-building)
+    by_t: dict[int, dict[str, float]] = {}
     if vals.size:
         for stay, lead, booked in panel.itertuples(index=False):
-            t = pos.get(pd.Timestamp(stay))
+            stay_ts = pd.Timestamp(stay)
+            t = pos.get(stay_ts)
             if t is None or np.isnan(vals[t]):
                 continue
-            row = _ml_row(
-                vals, t, pd.Timestamp(stay), float(booked), holiday_calendar,
-                lead=float(lead),
-            )
+            base = by_t.get(t)
+            if base is None:
+                base = _ml_row(vals, t, stay_ts, float("nan"), holiday_calendar)
+                by_t[t] = base
+            row = dict(base)
+            row["current_booked_rn"] = float(booked)
+            row["lead_days"] = float(lead)
             row["room_nights"] = float(vals[t])
             train_rows.append(row)
     if len(train_rows) < ML_MIN_TRAIN_OBS:

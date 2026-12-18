@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pandas as pd
 
@@ -86,6 +86,15 @@ class HolidayCalendar:
     # distancia (días) al feriado/evento dueño de cada fecha de ventana —
     # permite desempates verdaderos al combinar calendarios
     window_dists: pd.Series | None = None
+    # memos de consulta (openspec speed-up-feature-building): el calendario es
+    # inmutable, así que las respuestas por fecha se calculan una sola vez.
+    # Fuera de init/compare/repr: no cambian la identidad del calendario.
+    _dtn_cache: dict = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _wk_cache: dict = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def is_holiday(self, date) -> bool:
         """Solo feriados del calendario público (nunca eventos privados)."""
@@ -99,7 +108,11 @@ class HolidayCalendar:
         if len(self.dates) == 0:
             return float("nan")
         d = pd.Timestamp(date).normalize()
-        return float(abs((self.dates - d).days).min())
+        cached = self._dtn_cache.get(d)
+        if cached is None:
+            cached = float(abs((self.dates - d).days).min())
+            self._dtn_cache[d] = cached
+        return cached
 
     def window_key(self, date, property: str | None = None):
         """Clave del feriado/evento cuya ventana contiene la fecha.
@@ -108,6 +121,14 @@ class HolidayCalendar:
         luego el mapa scoped de ``property`` (eventos con propiedad asignada).
         Empate entre ambos: gana el global (el feriado es más amplio).
         """
+        ckey = (pd.Timestamp(date).normalize(), property)
+        if ckey in self._wk_cache:
+            return self._wk_cache[ckey]
+        key = self._window_key_uncached(date, property)
+        self._wk_cache[ckey] = key
+        return key
+
+    def _window_key_uncached(self, date, property: str | None = None):
         if len(self.windows) > 0:
             key = self.windows.get(pd.Timestamp(date).normalize())
             if key is not None and not pd.isna(key):
