@@ -181,12 +181,62 @@ def _wmape_or_nan(actual, pred) -> float:
         return float("nan")
 
 
+def _fold_window(
+    dem_p: pd.DataFrame, c: pd.Timestamp, dates: pd.DatetimeIndex,
+) -> pd.Series | None:
+    """Reales de la ventana del fold; ``None`` si la propiedad no es evaluable."""
+    # grilla diaria COMPLETA de la propiedad: el train se recorta as-of
+    # en el fit (fit_candidate filtra ≤ corte); los reales de la
+    # ventana del fold viven DESPUÉS del corte del fold
+    full = dem_p.groupby("stay_date")["room_nights"].sum().sort_index()
+    if full.empty:
+        return None
+    grid = pd.date_range(full.index.min(), full.index.max(), freq="D")
+    vals = full.reindex(grid).to_numpy(dtype=float)
+    series_daily = pd.Series(vals, index=grid)
+    actual_win = series_daily.reindex(dates).dropna()
+    train_obs = series_daily.loc[series_daily.index <= c].dropna()
+    if len(train_obs) < ML_MIN_TRAIN_OBS or actual_win.empty:
+        return None
+    return actual_win
+
+
+def _fold_model_task(
+    model: str, c: pd.Timestamp, dates: pd.DatetimeIndex,
+    dem_p: pd.DataFrame, pick_p: pd.DataFrame,
+    horizon: int, curve_params: dict | None, holiday_calendar,
+) -> pd.Series:
+    """Un (fold, propiedad, candidato) del benchmark: fit + predict.
+
+    Unidad independiente (solo lee sus datos): ``real_fold_metrics`` la puede
+    correr en procesos y ensamblar en el orden serial, con resultados
+    idénticos a la ejecución en serie (openspec parallel-benchmark).
+    """
+    fitted = fit_candidate(
+        model, dem_p, pick_p, c, horizon, curve_params, holiday_calendar
+    )
+    pred = predict_candidate(fitted, pick_p, dates)
+    return pred.set_index("stay_date")["raw_forecast_rn"]
+
+
+def _run_tasks(tasks: list[tuple], n_jobs: int) -> list[pd.Series]:
+    """Corre las tareas en serie o en procesos; devuelve en el orden recibido."""
+    if n_jobs == 1 or len(tasks) <= 1:
+        return [_fold_model_task(*t) for t in tasks]
+    from joblib import Parallel, delayed
+
+    return Parallel(n_jobs=n_jobs, backend="loky")(
+        delayed(_fold_model_task)(*t) for t in tasks
+    )
+
+
 def real_fold_metrics(
     dem: pd.DataFrame, pick: pd.DataFrame, cutoff: pd.Timestamp,
     horizon: int = FOLD_HORIZON, n_folds: int = 4,
     curve_params: dict | None = None,
     holiday_calendar=None,
     models: list[str] | None = None,
+    n_jobs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Métricas out-of-sample REALES de los 7 candidatos, por propiedad.
 
@@ -221,34 +271,43 @@ def real_fold_metrics(
     rows: list[dict] = []
     errors: list[dict] = []
     pred_rows: list[dict] = []
+    # ``n_jobs``: las tareas (fold, propiedad, candidato) son independientes;
+    # se ensamblan en el orden serial, así que el resultado no depende de n_jobs
+    dem_by_prop = {p: dem.loc[dem["property"] == p] for p in props}
+    pick_by_prop = {p: pick.loc[pick["property"] == p] for p in props}
+    fold_dates = [
+        pd.date_range(c + pd.Timedelta(days=1), periods=horizon, freq="D")
+        for c in fold_cutoffs
+    ]
+    windows: dict[tuple[int, str], pd.Series] = {}
     for fi, c in enumerate(fold_cutoffs):
-        dates = pd.date_range(c + pd.Timedelta(days=1), periods=horizon, freq="D")
+        for p in props:
+            win = _fold_window(dem_by_prop[p], c, fold_dates[fi])
+            if win is not None:
+                windows[(fi, p)] = win
+    keys = [
+        (fi, p, model)
+        for fi in range(len(fold_cutoffs)) for p in props if (fi, p) in windows
+        for model in model_list
+    ]
+    tasks = [
+        (
+            model, fold_cutoffs[fi], fold_dates[fi], dem_by_prop[p],
+            pick_by_prop[p], horizon, curve_params, holiday_calendar,
+        )
+        for fi, p, model in keys
+    ]
+    results = dict(zip(keys, _run_tasks(tasks, int(n_jobs))))
+    for fi, c in enumerate(fold_cutoffs):
         per_prop: dict[str, dict[str, pd.Series]] = {}
         actual_by_prop: dict[str, pd.Series] = {}
-        viable_by_model: dict[str, set[str]] = {m: set() for m in model_list}
         for p in props:
-            dem_p = dem.loc[dem["property"] == p]
-            pick_p = pick.loc[pick["property"] == p]
-            # grilla diaria COMPLETA de la propiedad: el train se recorta as-of
-            # en el fit (fit_candidate filtra ≤ corte); los reales de la
-            # ventana del fold viven DESPUÉS del corte del fold
-            full = dem_p.groupby("stay_date")["room_nights"].sum().sort_index()
-            if full.empty:
+            if (fi, p) not in windows:
                 continue
-            grid = pd.date_range(full.index.min(), full.index.max(), freq="D")
-            vals = full.reindex(grid).to_numpy(dtype=float)
-            series_daily = pd.Series(vals, index=grid)
-            actual_win = series_daily.reindex(dates).dropna()
-            train_obs = series_daily.loc[series_daily.index <= c].dropna()
-            if len(train_obs) < ML_MIN_TRAIN_OBS or actual_win.empty:
-                continue
+            actual_win = windows[(fi, p)]
             preds: dict[str, pd.Series] = {}
             for model in model_list:
-                fitted = fit_candidate(
-                    model, dem_p, pick_p, c, horizon, curve_params, holiday_calendar
-                )
-                pred = predict_candidate(fitted, pick_p, dates)
-                preds[model] = pred.set_index("stay_date")["raw_forecast_rn"]
+                preds[model] = results[(fi, p, model)]
                 for d, v in preds[model].items():
                     pred_rows.append(
                         {
@@ -539,6 +598,8 @@ def main(argv: list[str] | None = None) -> int:
     bench_cfg = dict(cfg.benchmark or {})
     fold_horizon = int(bench_cfg.get("fold_horizon_days", FOLD_HORIZON))
     n_folds = int(bench_cfg.get("n_folds", 4))
+    # procesos del benchmark (openspec parallel-benchmark); no cambia resultados
+    n_jobs = int(bench_cfg.get("n_jobs", 1))
     print(
         f"      folds de selección: {n_folds} × {fold_horizon}d "
         f"(tesing {n_folds * FOLD_SPACING}d previos al corte)"
@@ -568,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     folds, error_panel, fold_predictions = real_fold_metrics(
         dem, pick, cutoff, horizon=fold_horizon, n_folds=n_folds,
         curve_params=curve_params, holiday_calendar=holiday_cal,
+        n_jobs=n_jobs,
     )
     if folds.empty:
         print("ERROR: el benchmark no produjo evaluaciones (¿histórico insuficiente?).", file=sys.stderr)
@@ -592,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
             segment_folds, _, _ = real_fold_metrics(
                 dem_seg, pick_seg, cutoff, horizon=fold_horizon, n_folds=n_folds,
                 curve_params=curve_params, holiday_calendar=holiday_cal,
+                n_jobs=n_jobs,
             )
             print(f"      {len(segment_folds)} evaluaciones de segmento")
         else:
@@ -619,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
         revenue_folds, _, _ = real_fold_metrics(
             dem_rev, pick, cutoff, horizon=fold_horizon, n_folds=n_folds,
             curve_params=curve_params, holiday_calendar=holiday_cal,
+            n_jobs=n_jobs,
         )
         print(f"      {len(revenue_folds)} evaluaciones de revenue")
         if (cfg.adr or {}).get("enabled"):
@@ -626,6 +690,7 @@ def main(argv: list[str] | None = None) -> int:
             adr_folds, _, adr_preds = real_fold_metrics(
                 dem_rev, pick, cutoff, horizon=fold_horizon, n_folds=n_folds,
                 curve_params=curve_params, holiday_calendar=holiday_cal,
+                n_jobs=n_jobs,
                 models=list((cfg.adr or {}).get("candidates") or []) or None,
             )
             print(f"      {len(adr_folds)} evaluaciones de ADR")
@@ -646,6 +711,7 @@ def main(argv: list[str] | None = None) -> int:
         folds_eval, error_panel_eval, preds_eval = real_fold_metrics(
             dem, pick, cutoff_eval, horizon=fold_horizon, n_folds=n_folds,
             curve_params=curve_params, holiday_calendar=holiday_cal,
+            n_jobs=n_jobs,
         )
         if folds_eval.empty:
             print("ERROR: folds de evaluación sin datos (histórico insuficiente).", file=sys.stderr)

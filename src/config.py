@@ -143,6 +143,7 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
     benchmark_cfg = {
         "fold_horizon_days": int(bench_cfg.get("fold_horizon_days", 90)),
         "n_folds": int(bench_cfg.get("n_folds", 4)),
+        "n_jobs": int(bench_cfg.get("n_jobs", 1)),
     }
 
     seg_raw = dict(data.get("segments") or {})

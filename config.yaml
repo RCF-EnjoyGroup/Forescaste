@@ -165,6 +165,10 @@ pickup_curve:
 benchmark:
   fold_horizon_days: 90
   n_folds: 4
+  # procesos en paralelo para los folds del benchmark (openspec parallel-benchmark).
+  # No cambia resultados: las tareas se ensamblan en el orden serial. 1 = serie.
+  # 8 rinde igual que todos los núcleos (benchmark RN 74s -> 25s) con menos memoria.
+  n_jobs: 8
 
 # Monitoreo con estado entre corridas (spec monitoring): el registro persiste
 # métricas/campeón/cobertura de cada corrida para que el drift de métricas

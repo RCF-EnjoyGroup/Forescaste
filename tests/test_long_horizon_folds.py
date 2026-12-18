@@ -37,7 +37,7 @@ def test_config_benchmark_defaults_sin_seccion(tmp_path):
     yaml = tmp_path / "config.yaml"
     yaml.write_text("random_seed: 1\nforecast:\n  horizon_days: 90\n", encoding="utf-8")
     cfg = load_config(yaml)
-    assert cfg.benchmark == {"fold_horizon_days": 90, "n_folds": 4}
+    assert cfg.benchmark == {"fold_horizon_days": 90, "n_folds": 4, "n_jobs": 1}
 
 
 # --------------------------------------------------------------------------
